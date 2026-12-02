@@ -1106,23 +1106,22 @@ MACRO_CONFIG_INT(ClZzFentBotPyTimeoutMs, cl_zz_fentbot_py_timeout_ms, 2, 0, 50,
 	CFGFLAG_CLIENT | CFGFLAG_SAVE,
 	"KernelNet Fent bot Python: max wait time for inference (ms)")
 
-MACRO_CONFIG_INT(ClZzCompanionEnabled, cl_zz_companion_enabled, 0, 0, 1,
-	CFGFLAG_CLIENT | CFGFLAG_SAVE,
-	"KernelNet companion: enable dummy companion mode")
-MACRO_CONFIG_INT(
-	ClZzCompanionPyInfer, cl_zz_companion_py_infer, 0, 0, 1,
-	CFGFLAG_CLIENT | CFGFLAG_SAVE,
-	"KernelNet companion Python: enable localhost policy inference")
-MACRO_CONFIG_STR(ClZzCompanionPyAddr, cl_zz_companion_py_addr, 256,
-	"127.0.0.1:5657", CFGFLAG_CLIENT | CFGFLAG_SAVE,
-	"KernelNet companion Python: tcp address ip:port")
-MACRO_CONFIG_INT(ClZzCompanionPyTimeoutMs, cl_zz_companion_py_timeout_ms, 2, 0,
-	50, CFGFLAG_CLIENT | CFGFLAG_SAVE,
-	"KernelNet companion Python: max wait time for inference (ms)")
-MACRO_CONFIG_INT(ClZzCompanionFollowTiles, cl_zz_companion_follow_tiles, 5, 0,
-	30, CFGFLAG_CLIENT | CFGFLAG_SAVE,
-	"KernelNet companion: follow owner if farther than N tiles")
-
+MACRO_CONFIG_INT(ClZzCompanionEnabled, cl_zz_companion_enabled, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "KernelNet companion: enable dummy companion mode")
+MACRO_CONFIG_INT(ClZzCompanionToggleKey, cl_zz_companion_toggle_key, 0, 0, 512, CFGFLAG_CLIENT | CFGFLAG_SAVE, "KernelNet companion bind key (internal)")
+MACRO_CONFIG_INT(ClZzCompanionToggleMod, cl_zz_companion_toggle_mod, 0, 0, 7, CFGFLAG_CLIENT | CFGFLAG_SAVE, "KernelNet companion bind modifier mask (internal)")
+MACRO_CONFIG_INT(ClZzCompanionMode, cl_zz_companion_mode, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "KernelNet companion mode: 0=pvp, 1=gores")
+MACRO_CONFIG_INT(ClZzCompanionFightMode, cl_zz_companion_fight_mode, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "KernelNet companion: combat mode, attack enemies but never the owner")
+MACRO_CONFIG_INT(ClZzCompanionNoAggroTeam, cl_zz_companion_no_aggro_team, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "KernelNet companion: don't attack teammates and rescue them (owner has priority)")
+MACRO_CONFIG_INT(ClZzCompanionHitOnlyWars, cl_zz_companion_hit_only_wars, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "KernelNet companion: in fight mode attack only !war targets")
+MACRO_CONFIG_INT(ClZzCompanionGoresRescueAll, cl_zz_companion_gores_rescue_all, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "KernelNet companion gores: rescue all players with owner priority")
+MACRO_CONFIG_INT(ClZzCompanionGoresMinTiles, cl_zz_companion_gores_min_tiles, 4, 3, 20, CFGFLAG_CLIENT | CFGFLAG_SAVE, "KernelNet companion gores: minimum distance to owner in tiles")
+MACRO_CONFIG_INT(ClZzCompanionGoresMaxTiles, cl_zz_companion_gores_max_tiles, 12, 4, 30, CFGFLAG_CLIENT | CFGFLAG_SAVE, "KernelNet companion gores: maximum distance to owner in tiles")
+MACRO_CONFIG_INT(ClZzCompanionPyInfer, cl_zz_companion_py_infer, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "KernelNet companion Python: enable localhost policy inference")
+MACRO_CONFIG_STR(ClZzCompanionPyAddr, cl_zz_companion_py_addr, 256, "127.0.0.1:5657", CFGFLAG_CLIENT | CFGFLAG_SAVE, "KernelNet companion Python: tcp address ip:port")
+MACRO_CONFIG_INT(ClZzCompanionPyTimeoutMs, cl_zz_companion_py_timeout_ms, 2, 0, 50, CFGFLAG_CLIENT | CFGFLAG_SAVE, "KernelNet companion Python: max wait time for inference (ms)")
+MACRO_CONFIG_INT(ClZzCompanionFollowTiles, cl_zz_companion_follow_tiles, 30, 5, 200, CFGFLAG_CLIENT | CFGFLAG_SAVE, "KernelNet companion: follow owner if farther than N tiles")
+MACRO_CONFIG_INT(ClZzCompanionSpacingTiles, cl_zz_companion_spacing_tiles, 3, 1, 20, CFGFLAG_CLIENT | CFGFLAG_SAVE, "KernelNet companion: preferred spacing from owner in tiles")
+MACRO_CONFIG_INT(ClZzCompanionRescueOnlyFrozen, cl_zz_companion_rescue_only_frozen, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "KernelNet companion: 1=rescue only when owner already frozen, 0=proactive avoid+rescue")
 MACRO_CONFIG_INT(ClZzKogAiEnabled, cl_zz_kog_ai_enabled, 0, 0, 1,
 	CFGFLAG_CLIENT | CFGFLAG_SAVE,
 	"KernelNet KoG AI: enable AI player controller")

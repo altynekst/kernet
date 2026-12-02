@@ -671,6 +671,3574 @@ bool CGameClient::FentBotPyInferAction(int DummyIndex, const vec2 &LocalPos,
 	return true;
 }
 
+// [melancholy-companion-port-v1]
+namespace
+{
+struct SCompanionLocalAction
+{
+	int m_Direction = 0;
+	bool m_Jump = false;
+	bool m_Hook = false;
+	bool m_HookOwner = false;
+	vec2 m_AimDir = vec2(0.0f, -1.0f);
+	vec2 m_HookPos = vec2(0.0f, 0.0f);
+};
+
+struct SCompanionLocalEval
+{
+	bool m_DummyDangerEnd = false;
+	bool m_OwnerDangerEnd = false;
+	bool m_OwnerFrozenEnd = false;
+	int m_FirstDummyDangerTick = 999;
+	int m_FirstOwnerDangerTick = 999;
+	int m_MaxDummyFrozenTicks = 0;
+	int m_MaxOwnerFrozenTicks = 0;
+	bool m_DummySafeEnd = false;
+	bool m_HookedOwner = false;
+	bool m_HookedGround = false;
+	bool m_CanHammerOwnerEnd = false;
+	bool m_CanHookOwnerEnd = false;
+	vec2 m_DummyFinalPos = vec2(0.0f, 0.0f);
+	vec2 m_OwnerFinalPos = vec2(0.0f, 0.0f);
+};
+
+struct SCompanionAvoidEval
+{
+	bool m_HasDummyDanger = false;
+	int m_FirstDummyDangerTick = 999;
+	bool m_OwnerFrozenEnd = false;
+	int m_MaxDummyFrozenTicks = 0;
+	int m_MaxOwnerFrozenTicks = 0;
+	bool m_DummySafeEnd = false;
+	bool m_HookedOwner = false;
+	bool m_HookedGround = false;
+	bool m_CanHammerOwnerEnd = false;
+	bool m_CanHookOwnerEnd = false;
+	bool m_OwnerDangerEnd = false;
+	vec2 m_DummyFinalPos = vec2(0.0f, 0.0f);
+	vec2 m_OwnerFinalPos = vec2(0.0f, 0.0f);
+};
+
+struct SCompanionFightEval
+{
+	bool m_DummyDangerEnd = false;
+	bool m_DummySafeEnd = false;
+	bool m_HookedTarget = false;
+	bool m_HookedGround = false;
+	bool m_CanHammerTargetEnd = false;
+	bool m_CanHookTargetEnd = false;
+	vec2 m_DummyFinalPos = vec2(0.0f, 0.0f);
+	vec2 m_TargetFinalPos = vec2(0.0f, 0.0f);
+};
+
+enum ECompanionStandFightComboPhase
+{
+	COMPANION_STAND_COMBO_NONE = 0,
+	COMPANION_STAND_COMBO_PULL = 1,
+	COMPANION_STAND_COMBO_RELEASE = 2,
+};
+
+struct SCompanionStandFightComboState
+{
+	int m_TargetCid = -1;
+	int m_Phase = COMPANION_STAND_COMBO_NONE;
+	int m_HoldDir = 0;
+	int m_PhaseTicks = 0;
+	int m_LastGameTick = -1;
+};
+
+enum ECompanionMode
+{
+	COMPANION_MODE_PVP = 0,
+	COMPANION_MODE_GORES = 1,
+};
+
+struct SCompanionGoresDoubleHammerState
+{
+	int m_TargetCid = -1;
+	int m_Phase = 0; // 0=idle, 1=first sent, waiting for second
+	int m_Ticks = 0;
+	int m_LastGameTick = -1;
+};
+
+bool CompanionCharacterFrozen(const CCharacter *pCharacter)
+{
+	if(!pCharacter)
+		return false;
+	return pCharacter->m_FreezeTime > 0 || pCharacter->Core()->m_FreezeEnd != 0 || pCharacter->Core()->m_IsInFreeze || pCharacter->Core()->m_DeepFrozen;
+}
+
+bool CompanionDangerTile(int Tile)
+{
+	return Tile == TILE_FREEZE || Tile == TILE_DFREEZE || Tile == TILE_LFREEZE || Tile == TILE_DEATH;
+}
+
+bool CompanionDangerIndex(const CCollision *pCollision, int Index)
+{
+	if(!pCollision || Index < 0)
+		return false;
+
+	if(CompanionDangerTile(pCollision->GetTileIndex(Index)) ||
+		CompanionDangerTile(pCollision->GetFrontTileIndex(Index)) ||
+		CompanionDangerTile(pCollision->GetSwitchType(Index)))
+	{
+		return true;
+	}
+
+	return pCollision->IsTeleport(Index) != 0 ||
+		pCollision->IsEvilTeleport(Index) != 0 ||
+		pCollision->IsCheckTeleport(Index) ||
+		pCollision->IsCheckEvilTeleport(Index);
+}
+
+bool CompanionDangerPath(const CCollision *pCollision, vec2 From, vec2 To)
+{
+	if(!pCollision)
+		return false;
+
+	const int Samples = std::max(1, round_to_int(distance(From, To) / 6.0f));
+	for(int i = 0; i <= Samples; i++)
+	{
+		const float T = Samples > 0 ? (float)i / (float)Samples : 0.0f;
+		const vec2 Pos = mix(From, To, T);
+		if(CompanionDangerIndex(pCollision, pCollision->GetPureMapIndex(Pos)))
+			return true;
+	}
+	return false;
+}
+
+bool CompanionDangerPos(const CCollision *pCollision, vec2 Pos)
+{
+	return CompanionDangerIndex(pCollision, pCollision->GetPureMapIndex(Pos));
+}
+
+bool CompanionCharacterDanger(const CCollision *pCollision, const CCharacter *pCharacter)
+{
+	if(!pCharacter)
+		return true;
+	if(pCharacter->m_FreezeTime > 0 || pCharacter->Core()->m_FreezeEnd != 0 || pCharacter->Core()->m_IsInFreeze || pCharacter->Core()->m_DeepFrozen)
+		return true;
+	return CompanionDangerPos(pCollision, pCharacter->GetPos());
+}
+
+bool CompanionSafeStandPos(const CCollision *pCollision, vec2 Pos)
+{
+	if(!pCollision)
+		return false;
+
+	const vec2 aOffsets[] = {
+		vec2(0.0f, 0.0f),
+		vec2(0.0f, -14.0f),
+		vec2(0.0f, 14.0f),
+		vec2(-12.0f, 0.0f),
+		vec2(12.0f, 0.0f),
+	};
+
+	for(const vec2 &Offset : aOffsets)
+	{
+		const vec2 TestPos = Pos + Offset;
+		const int Index = pCollision->GetPureMapIndex(TestPos);
+		if(Index < 0)
+			return false;
+		if(CompanionDangerIndex(pCollision, Index))
+			return false;
+
+		const int Tile = pCollision->GetTileIndex(Index);
+		const int FrontTile = pCollision->GetFrontTileIndex(Index);
+		if(Tile == TILE_SOLID || Tile == TILE_NOHOOK || FrontTile == TILE_SOLID || FrontTile == TILE_NOHOOK)
+			return false;
+	}
+	return true;
+}
+
+int CompanionTeeIndexFromCid(CGameClient *pGameClient, int Cid)
+{
+	if(!pGameClient)
+		return 1;
+	if(Cid == pGameClient->m_aLocalIds[0])
+		return 0;
+	if(Cid == pGameClient->m_aLocalIds[1])
+		return 1;
+	return !g_Config.m_ClDummy;
+}
+
+float CompanionHookLengthForCid(CGameClient *pGameClient, int Cid)
+{
+	if(!pGameClient)
+		return 380.0f;
+	const int Tee = std::clamp(CompanionTeeIndexFromCid(pGameClient, Cid), 0, NUM_DUMMIES - 1);
+	return (float)pGameClient->m_aTuning[Tee].m_HookLength;
+}
+
+bool CompanionIsGrounded(const CCollision *pCollision, vec2 Pos)
+{
+	if(!pCollision)
+		return false;
+	const float Half = CCharacterCore::PhysicalSize() * 0.5f;
+	return pCollision->CheckPoint(Pos.x + Half, Pos.y + Half + 5.0f) ||
+		pCollision->CheckPoint(Pos.x - Half, Pos.y + Half + 5.0f);
+}
+
+int CompanionChooseLateralDir(const CCollision *pCollision, vec2 DummyPos, vec2 TargetPos, int PreferredDir, bool PushOffTarget)
+{
+	if(!pCollision)
+		return PreferredDir;
+
+	float BestScore = -1e18f;
+	int BestDir = 0;
+	for(int Dir = -1; Dir <= 1; Dir += 2)
+	{
+		float Score = 0.0f;
+		const vec2 NearPos = DummyPos + vec2((float)Dir * 28.0f, 0.0f);
+		const vec2 FarPos = DummyPos + vec2((float)Dir * 56.0f, 0.0f);
+		if(pCollision->IntersectLine(DummyPos, NearPos, nullptr, nullptr) == 0)
+			Score += 24.0f;
+		else
+			Score -= 120.0f;
+		if(!CompanionDangerPath(pCollision, DummyPos, NearPos))
+			Score += 18.0f;
+		else
+			Score -= 70.0f;
+		if(CompanionSafeStandPos(pCollision, NearPos))
+			Score += 32.0f;
+		else
+			Score -= 24.0f;
+		if(CompanionSafeStandPos(pCollision, FarPos))
+			Score += 12.0f;
+		if(PreferredDir != 0)
+			Score += (Dir == PreferredDir) ? 9.0f : -3.0f;
+
+		if(PushOffTarget)
+		{
+			const float Dx = TargetPos.x - DummyPos.x;
+			if((Dir < 0 && Dx > 0.0f) || (Dir > 0 && Dx < 0.0f))
+				Score += 26.0f;
+			else
+				Score -= 8.0f;
+			const vec2 TargetSideProbe = TargetPos + vec2((float)Dir * 46.0f, 4.0f);
+			if(pCollision->IntersectLine(TargetPos, TargetSideProbe, nullptr, nullptr) == 0)
+				Score += 14.0f;
+			if(CompanionDangerPos(pCollision, TargetSideProbe))
+				Score -= 10.0f;
+		}
+
+		if(Score > BestScore)
+		{
+			BestScore = Score;
+			BestDir = Dir;
+		}
+	}
+	return BestDir != 0 ? BestDir : PreferredDir;
+}
+
+bool CompanionFindNearestSafePos(const CCollision *pCollision, vec2 Center, vec2 BiasDir, vec2 *pOutPos)
+{
+	if(!pCollision || !pOutPos)
+		return false;
+
+	const int CenterIndex = pCollision->GetPureMapIndex(Center);
+	if(CenterIndex < 0)
+		return false;
+
+	const int W = pCollision->GetWidth();
+	const int H = pCollision->GetHeight();
+	const int Cx = CenterIndex % W;
+	const int Cy = CenterIndex / W;
+	const vec2 Bias = length(BiasDir) > 0.001f ? normalize(BiasDir) : vec2(0.0f, 0.0f);
+
+	bool Found = false;
+	float BestScore = 1e18f;
+	vec2 BestPos = Center;
+
+	for(int Radius = 0; Radius <= 6; Radius++)
+	{
+		for(int Dy = -Radius; Dy <= Radius; Dy++)
+		{
+			for(int Dx = -Radius; Dx <= Radius; Dx++)
+			{
+				if(Radius != 0 && absolute(Dx) != Radius && absolute(Dy) != Radius)
+					continue;
+
+				const int Tx = std::clamp(Cx + Dx, 0, std::max(0, W - 1));
+				const int Ty = std::clamp(Cy + Dy, 0, std::max(0, H - 1));
+				const vec2 Pos = vec2(Tx * 32.0f + 16.0f, Ty * 32.0f + 16.0f);
+				if(!CompanionSafeStandPos(pCollision, Pos))
+					continue;
+
+				float Score = distance(Pos, Center);
+				if(length(Bias) > 0.001f)
+				{
+					const vec2 Dir = normalize(Pos - Center);
+					Score -= dot(Dir, Bias) * 12.0f;
+				}
+				if(!Found || Score < BestScore)
+				{
+					Found = true;
+					BestScore = Score;
+					BestPos = Pos;
+				}
+			}
+		}
+		if(Found)
+			break;
+	}
+
+	if(!Found)
+		return false;
+
+	*pOutPos = BestPos;
+	return true;
+}
+
+bool CompanionBuildPathRoute(const CCollision *pCollision, vec2 StartPos, vec2 GoalPos, vec2 *pOutStep, vec2 *pOutPoints, int MaxPoints, int *pOutNumPoints)
+{
+	if(!pCollision || !pOutStep)
+		return false;
+
+	const int StartIndex = pCollision->GetPureMapIndex(StartPos);
+	const int GoalIndex = pCollision->GetPureMapIndex(GoalPos);
+	if(StartIndex < 0 || GoalIndex < 0)
+		return false;
+
+	auto WritePoints = [&](const std::vector<vec2> &vPoints) {
+		if(pOutNumPoints)
+			*pOutNumPoints = 0;
+		if(!pOutPoints || MaxPoints <= 0 || !pOutNumPoints)
+			return;
+		const int Count = std::min((int)vPoints.size(), MaxPoints);
+		for(int i = 0; i < Count; i++)
+			pOutPoints[i] = vPoints[i];
+		*pOutNumPoints = Count;
+	};
+
+	if(!CompanionDangerPath(pCollision, StartPos, GoalPos) && pCollision->IntersectLine(StartPos, GoalPos, nullptr, nullptr) == 0)
+	{
+		*pOutStep = GoalPos;
+		WritePoints({StartPos, GoalPos});
+		return true;
+	}
+
+	const int W = pCollision->GetWidth();
+	const int H = pCollision->GetHeight();
+	const int StartX = StartIndex % W;
+	const int StartY = StartIndex / W;
+	const int GoalX = GoalIndex % W;
+	const int GoalY = GoalIndex / W;
+	const int Margin = 10;
+	const int MinX = std::max(0, minimum(StartX, GoalX) - Margin);
+	const int MaxX = std::min(W - 1, maximum(StartX, GoalX) + Margin);
+	const int MinY = std::max(0, minimum(StartY, GoalY) - Margin);
+	const int MaxY = std::min(H - 1, maximum(StartY, GoalY) + Margin);
+	const int BoxW = MaxX - MinX + 1;
+	const int BoxH = MaxY - MinY + 1;
+	if(BoxW <= 0 || BoxH <= 0)
+		return false;
+
+	auto LocalIndex = [&](int X, int Y) {
+		return (Y - MinY) * BoxW + (X - MinX);
+	};
+	auto TileCenter = [&](int X, int Y) {
+		return vec2(X * 32.0f + 16.0f, Y * 32.0f + 16.0f);
+	};
+	auto Passable = [&](int X, int Y) {
+		if(X < MinX || X > MaxX || Y < MinY || Y > MaxY)
+			return false;
+		return CompanionSafeStandPos(pCollision, TileCenter(X, Y));
+	};
+
+	if(!Passable(StartX, StartY) || !Passable(GoalX, GoalY))
+		return false;
+
+	const int StartLocal = LocalIndex(StartX, StartY);
+	const int GoalLocal = LocalIndex(GoalX, GoalY);
+	std::vector<int> vParent(BoxW * BoxH, -1);
+	std::vector<int> vQueue;
+	vQueue.reserve(BoxW * BoxH);
+	vParent[StartLocal] = StartLocal;
+	vQueue.push_back(StartLocal);
+	size_t Head = 0;
+
+	while(Head < vQueue.size() && vParent[GoalLocal] == -1)
+	{
+		const int Cur = vQueue[Head++];
+		const int LocalX = Cur % BoxW;
+		const int LocalY = Cur / BoxW;
+		const int X = MinX + LocalX;
+		const int Y = MinY + LocalY;
+		static const int s_aDx[4] = {1, -1, 0, 0};
+		static const int s_aDy[4] = {0, 0, 1, -1};
+		for(int Dir = 0; Dir < 4; Dir++)
+		{
+			const int Nx = X + s_aDx[Dir];
+			const int Ny = Y + s_aDy[Dir];
+			if(!Passable(Nx, Ny))
+				continue;
+			const int Next = LocalIndex(Nx, Ny);
+			if(vParent[Next] != -1)
+				continue;
+			vParent[Next] = Cur;
+			vQueue.push_back(Next);
+		}
+	}
+
+	if(vParent[GoalLocal] == -1)
+		return false;
+
+	std::vector<int> vPath;
+	for(int Cur = GoalLocal;; Cur = vParent[Cur])
+	{
+		vPath.push_back(Cur);
+		if(Cur == StartLocal)
+			break;
+	}
+	std::reverse(vPath.begin(), vPath.end());
+
+	std::vector<vec2> vPoints;
+	vPoints.reserve(vPath.size() + 1);
+	vPoints.push_back(StartPos);
+	for(size_t i = 1; i < vPath.size(); i++)
+	{
+		const int Node = vPath[i];
+		const int NodeX = MinX + (Node % BoxW);
+		const int NodeY = MinY + (Node / BoxW);
+		vPoints.push_back(TileCenter(NodeX, NodeY));
+	}
+	if(vPoints.empty() || distance(vPoints.back(), GoalPos) > 4.0f)
+		vPoints.push_back(GoalPos);
+
+	vec2 Lookahead = vPoints.size() >= 2 ? vPoints[1] : GoalPos;
+	float Travel = 0.0f;
+	for(size_t i = 1; i < vPoints.size(); i++)
+	{
+		Travel += distance(vPoints[i - 1], vPoints[i]);
+		Lookahead = vPoints[i];
+		if(vPoints[i].y < StartPos.y - 10.0f || Travel >= 96.0f || i >= 4)
+			break;
+	}
+
+	*pOutStep = Lookahead;
+	WritePoints(vPoints);
+	return true;
+}
+
+bool CompanionFreezeTile(int Tile)
+{
+	return Tile == TILE_FREEZE || Tile == TILE_DFREEZE || Tile == TILE_LFREEZE;
+}
+
+bool CompanionFollowBlockedIndex(const CCollision *pCollision, int Index)
+{
+	if(!pCollision || Index < 0)
+		return true;
+
+	if(pCollision->GetTileIndex(Index) == TILE_DEATH || pCollision->GetFrontTileIndex(Index) == TILE_DEATH || pCollision->GetSwitchType(Index) == TILE_DEATH)
+		return true;
+
+	return pCollision->IsTeleport(Index) != 0 ||
+		pCollision->IsEvilTeleport(Index) != 0 ||
+		pCollision->IsCheckTeleport(Index) ||
+		pCollision->IsCheckEvilTeleport(Index);
+}
+
+bool CompanionFollowPassablePos(const CCollision *pCollision, vec2 Pos, bool *pOutFreeze = nullptr)
+{
+	if(!pCollision)
+		return false;
+
+	const vec2 aOffsets[] = {
+		vec2(0.0f, 0.0f),
+		vec2(0.0f, -14.0f),
+		vec2(0.0f, 14.0f),
+		vec2(-12.0f, 0.0f),
+		vec2(12.0f, 0.0f),
+	};
+
+	bool Freeze = false;
+	for(const vec2 &Off : aOffsets)
+	{
+		const vec2 Probe = Pos + Off;
+		if(pCollision->CheckPoint(Probe))
+			return false;
+
+		const int Index = pCollision->GetPureMapIndex(Probe);
+		if(CompanionFollowBlockedIndex(pCollision, Index))
+			return false;
+		if(Index >= 0 && (CompanionFreezeTile(pCollision->GetTileIndex(Index)) || CompanionFreezeTile(pCollision->GetFrontTileIndex(Index)) || CompanionFreezeTile(pCollision->GetSwitchType(Index))))
+			Freeze = true;
+	}
+
+	if(pOutFreeze)
+		*pOutFreeze = Freeze;
+	return true;
+}
+
+bool CompanionBuildFollowRoute(const CCollision *pCollision, vec2 StartPos, vec2 GoalPos, bool IgnoreFreezeCost, std::vector<vec2> &vOutPoints)
+{
+	vOutPoints.clear();
+	if(!pCollision)
+		return false;
+
+	const int StartIndex = pCollision->GetPureMapIndex(StartPos);
+	const int GoalIndex = pCollision->GetPureMapIndex(GoalPos);
+	if(StartIndex < 0 || GoalIndex < 0)
+		return false;
+
+	const int W = pCollision->GetWidth();
+	const int H = pCollision->GetHeight();
+	const int StartX = StartIndex % W;
+	const int StartY = StartIndex / W;
+	const int GoalX = GoalIndex % W;
+	const int GoalY = GoalIndex / W;
+	const int Margin = 14;
+	const int MinX = std::max(0, minimum(StartX, GoalX) - Margin);
+	const int MaxX = std::min(W - 1, maximum(StartX, GoalX) + Margin);
+	const int MinY = std::max(0, minimum(StartY, GoalY) - Margin);
+	const int MaxY = std::min(H - 1, maximum(StartY, GoalY) + Margin);
+	const int BoxW = MaxX - MinX + 1;
+	const int BoxH = MaxY - MinY + 1;
+	if(BoxW <= 0 || BoxH <= 0)
+		return false;
+
+	auto LocalIndex = [&](int X, int Y) {
+		return (Y - MinY) * BoxW + (X - MinX);
+	};
+	auto TileCenter = [&](int X, int Y) {
+		return vec2(X * 32.0f + 16.0f, Y * 32.0f + 16.0f);
+	};
+	auto Passable = [&](int X, int Y, bool *pOutFreeze = nullptr) {
+		if(X < MinX || X > MaxX || Y < MinY || Y > MaxY)
+			return false;
+		return CompanionFollowPassablePos(pCollision, TileCenter(X, Y), pOutFreeze);
+	};
+
+	bool DummyFreeze = false;
+	if(!Passable(StartX, StartY, &DummyFreeze) || !Passable(GoalX, GoalY, &DummyFreeze))
+		return false;
+
+	const int StartLocal = LocalIndex(StartX, StartY);
+	const int GoalLocal = LocalIndex(GoalX, GoalY);
+	const int NumNodes = BoxW * BoxH;
+	std::vector<int> vParent(NumNodes, -1);
+	std::vector<float> vG(NumNodes, std::numeric_limits<float>::infinity());
+	using SOpenNode = std::pair<float, int>;
+	std::priority_queue<SOpenNode, std::vector<SOpenNode>, std::greater<SOpenNode>> Open;
+
+	auto Heuristic = [&](int X, int Y) {
+		return (float)(absolute(X - GoalX) + absolute(Y - GoalY));
+	};
+
+	vParent[StartLocal] = StartLocal;
+	vG[StartLocal] = 0.0f;
+	Open.emplace(Heuristic(StartX, StartY), StartLocal);
+	static const int s_aDx[4] = {1, -1, 0, 0};
+	static const int s_aDy[4] = {0, 0, 1, -1};
+
+	while(!Open.empty())
+	{
+		const SOpenNode Cur = Open.top();
+		Open.pop();
+		const int Node = Cur.second;
+		if(Node == GoalLocal)
+			break;
+		if(Cur.first > vG[Node] + 512.0f)
+			continue;
+
+		const int X = MinX + (Node % BoxW);
+		const int Y = MinY + (Node / BoxW);
+		for(int Dir = 0; Dir < 4; Dir++)
+		{
+			const int Nx = X + s_aDx[Dir];
+			const int Ny = Y + s_aDy[Dir];
+			bool Freeze = false;
+			if(!Passable(Nx, Ny, &Freeze))
+				continue;
+			const int Next = LocalIndex(Nx, Ny);
+			float StepCost = 1.0f;
+			if(Freeze && !IgnoreFreezeCost)
+				StepCost += 0.55f;
+			const float NewG = vG[Node] + StepCost;
+			if(NewG + 0.001f >= vG[Next])
+				continue;
+			vG[Next] = NewG;
+			vParent[Next] = Node;
+			Open.emplace(NewG + Heuristic(Nx, Ny), Next);
+		}
+	}
+
+	if(vParent[GoalLocal] == -1)
+		return false;
+
+	std::vector<int> vPath;
+	for(int Cur = GoalLocal;; Cur = vParent[Cur])
+	{
+		vPath.push_back(Cur);
+		if(Cur == StartLocal)
+			break;
+	}
+	std::reverse(vPath.begin(), vPath.end());
+
+	vOutPoints.reserve(vPath.size() + 1);
+	vOutPoints.push_back(StartPos);
+	for(size_t i = 1; i < vPath.size(); i++)
+	{
+		const int Node = vPath[i];
+		const int NodeX = MinX + (Node % BoxW);
+		const int NodeY = MinY + (Node / BoxW);
+		vOutPoints.push_back(TileCenter(NodeX, NodeY));
+	}
+	if(vOutPoints.empty() || distance(vOutPoints.back(), GoalPos) > 4.0f)
+		vOutPoints.push_back(GoalPos);
+	return true;
+}
+
+float CompanionEstimateRouteFreezeSeconds(CGameClient *pGameClient, int DummyCid, const std::vector<vec2> &vRoute)
+{
+	if(!pGameClient || DummyCid < 0 || vRoute.size() < 2)
+		return 0.0f;
+
+	CGameWorld SimWorld;
+	SimWorld.CopyWorld(&pGameClient->m_RegularPredictedWorld);
+	CCharacter *pDummyStart = SimWorld.GetCharacterById(DummyCid);
+	if(!pDummyStart)
+		return 0.0f;
+
+	const int TickSpeed = std::max(1, pGameClient->Client()->GameTickSpeed());
+	const int SimTicks = std::max(TickSpeed * 2, 180);
+	int Waypoint = 1;
+	int ConsecutiveFrozen = 0;
+	int MaxConsecutiveFrozen = 0;
+	CNetObj_PlayerInput Input = pGameClient->m_DummyInput;
+	Input.m_PlayerFlags = pGameClient->m_DummyInput.m_PlayerFlags;
+
+	for(int Tick = 0; Tick < SimTicks; Tick++)
+	{
+		CCharacter *pDummy = SimWorld.GetCharacterById(DummyCid);
+		if(!pDummy)
+			break;
+		const vec2 Pos = pDummy->GetPos();
+		while(Waypoint + 1 < (int)vRoute.size() && distance(Pos, vRoute[Waypoint]) < 20.0f)
+			Waypoint++;
+		const vec2 TargetPos = vRoute[std::min(Waypoint, (int)vRoute.size() - 1)];
+		const vec2 Delta = TargetPos - Pos;
+		const float Dist = length(Delta);
+		const vec2 AimDir = Dist > 0.001f ? normalize(Delta) : vec2(0.0f, -1.0f);
+
+		Input.m_Direction = fabsf(Delta.x) > 10.0f ? (Delta.x > 0.0f ? 1 : -1) : 0;
+		Input.m_Jump = (Delta.y < -18.0f) ? 1 : 0;
+		Input.m_Hook = (Dist > 84.0f && AimDir.y < -0.2f) ? 1 : 0;
+		Input.m_TargetX = round_to_int(AimDir.x * 1000.0f);
+		Input.m_TargetY = round_to_int(AimDir.y * 1000.0f);
+		if(Input.m_TargetX == 0 && Input.m_TargetY == 0)
+			Input.m_TargetY = -1;
+
+		pDummy->OnDirectInput(&Input);
+		SimWorld.m_GameTick++;
+		pDummy->OnPredictedInput(&Input);
+		SimWorld.Tick();
+
+		pDummy = SimWorld.GetCharacterById(DummyCid);
+		if(!pDummy)
+			break;
+		if(CompanionCharacterFrozen(pDummy))
+		{
+			ConsecutiveFrozen++;
+			MaxConsecutiveFrozen = maximum(MaxConsecutiveFrozen, ConsecutiveFrozen);
+		}
+		else
+		{
+			ConsecutiveFrozen = 0;
+		}
+	}
+
+	return (float)MaxConsecutiveFrozen / (float)TickSpeed;
+}
+
+bool CompanionBuildPathStep(const CCollision *pCollision, vec2 StartPos, vec2 GoalPos, vec2 *pOutStep)
+{
+	return CompanionBuildPathRoute(pCollision, StartPos, GoalPos, pOutStep, nullptr, 0, nullptr);
+}
+
+bool CompanionFindLocalViaPos(const CCollision *pCollision, vec2 StartPos, vec2 GoalPos, vec2 *pOutVia)
+{
+	if(!pCollision || !pOutVia)
+		return false;
+
+	if(!CompanionDangerPath(pCollision, StartPos, GoalPos) && pCollision->IntersectLine(StartPos, GoalPos, nullptr, nullptr) == 0)
+		return false;
+
+	const int StartIndex = pCollision->GetPureMapIndex(StartPos);
+	if(StartIndex < 0)
+		return false;
+
+	const int W = pCollision->GetWidth();
+	const int H = pCollision->GetHeight();
+	const int StartX = StartIndex % W;
+	const int StartY = StartIndex / W;
+	bool Found = false;
+	float BestScore = 1e18f;
+	vec2 BestPos = StartPos;
+
+	for(int Radius = 1; Radius <= 8; Radius++)
+	{
+		for(int Dy = -Radius; Dy <= Radius; Dy++)
+		{
+			for(int Dx = -Radius; Dx <= Radius; Dx++)
+			{
+				if(absolute(Dx) != Radius && absolute(Dy) != Radius)
+					continue;
+				const int Tx = std::clamp(StartX + Dx, 0, std::max(0, W - 1));
+				const int Ty = std::clamp(StartY + Dy, 0, std::max(0, H - 1));
+				const vec2 Pos = vec2(Tx * 32.0f + 16.0f, Ty * 32.0f + 16.0f);
+				if(!CompanionSafeStandPos(pCollision, Pos))
+					continue;
+				if(CompanionDangerPath(pCollision, StartPos, Pos))
+					continue;
+				if(pCollision->IntersectLine(StartPos, Pos, nullptr, nullptr) != 0)
+					continue;
+
+				const float Progress = distance(StartPos, GoalPos) - distance(Pos, GoalPos);
+				if(Progress < 12.0f)
+					continue;
+
+				float Score = distance(Pos, GoalPos) + distance(StartPos, Pos) * 0.30f;
+				if(pCollision->IntersectLine(Pos, GoalPos, nullptr, nullptr) == 0 && !CompanionDangerPath(pCollision, Pos, GoalPos))
+					Score -= 24.0f;
+				if(Pos.y > StartPos.y + 28.0f)
+					Score += 18.0f;
+				if(!Found || Score < BestScore)
+				{
+					Found = true;
+					BestScore = Score;
+					BestPos = Pos;
+				}
+			}
+		}
+		if(Found)
+			break;
+	}
+
+	if(!Found)
+		return false;
+
+	*pOutVia = BestPos;
+	return true;
+}
+
+float CompanionAnchorTravelScore(const CCollision *pCollision, vec2 StartPos, vec2 GoalPos)
+{
+	float Score = distance(StartPos, GoalPos);
+
+	vec2 StepPos;
+	if(CompanionBuildPathStep(pCollision, StartPos, GoalPos, &StepPos))
+	{
+		Score -= 22.0f;
+		Score += distance(StartPos, StepPos) * 0.10f;
+	}
+	else
+	{
+		vec2 ViaPos;
+		if(CompanionFindLocalViaPos(pCollision, StartPos, GoalPos, &ViaPos))
+		{
+			Score -= 8.0f;
+			Score += distance(StartPos, ViaPos) * 0.18f;
+		}
+		else
+		{
+			Score += 80.0f;
+		}
+	}
+
+	return Score;
+}
+
+int CompanionPredictDangerTick(CGameClient *pGameClient, int ClientId, int MaxTicks, vec2 *pOutDangerPos)
+{
+	if(!pGameClient || ClientId < 0)
+		return MaxTicks;
+
+	CGameWorld FutureWorld;
+	FutureWorld.CopyWorld(&pGameClient->m_RegularPredictedWorld);
+	const CCollision *pCollision = FutureWorld.Collision();
+	CCharacter *pCharacter = FutureWorld.GetCharacterById(ClientId);
+	if(!pCollision || !pCharacter)
+		return MaxTicks;
+
+	if(CompanionCharacterDanger(pCollision, pCharacter))
+	{
+		if(pOutDangerPos)
+			*pOutDangerPos = pCharacter->GetPos();
+		return 0;
+	}
+
+	for(int Tick = 0; Tick < MaxTicks; Tick++)
+	{
+		pCharacter = FutureWorld.GetCharacterById(ClientId);
+		if(!pCharacter)
+			break;
+		const vec2 PrevPos = pCharacter->GetPos();
+		FutureWorld.Tick();
+		pCharacter = FutureWorld.GetCharacterById(ClientId);
+		if(!pCharacter)
+			break;
+		if(CompanionCharacterDanger(pCollision, pCharacter) || CompanionDangerPath(pCollision, PrevPos, pCharacter->GetPos()))
+		{
+			if(pOutDangerPos)
+				*pOutDangerPos = pCharacter->GetPos();
+			return Tick + 1;
+		}
+	}
+
+	return MaxTicks;
+}
+
+float CompanionPointSegmentDistance(vec2 Point, vec2 From, vec2 To)
+{
+	const vec2 Segment = To - From;
+	const float LenSq = dot(Segment, Segment);
+	if(LenSq < 0.0001f)
+		return distance(Point, From);
+	float T = dot(Point - From, Segment) / LenSq;
+	T = std::clamp(T, 0.0f, 1.0f);
+	return distance(Point, From + Segment * T);
+}
+
+bool CompanionResolveHookTarget(CGameClient *pGameClient, vec2 DummyPos, vec2 AimDir, float HookLen, int OwnerCid, vec2 OwnerPos, bool AllowOwner, vec2 *pOutHookPos, bool *pOutHooksOwner)
+{
+	if(!pGameClient || !pOutHookPos || !pOutHooksOwner)
+		return false;
+
+	AimDir = length(AimDir) > 0.001f ? normalize(AimDir) : vec2(0.0f, -1.0f);
+	*pOutHooksOwner = false;
+
+	if(AllowOwner)
+	{
+		const vec2 SegmentEnd = DummyPos + AimDir * HookLen;
+		if(distance(DummyPos, OwnerPos) <= HookLen + CCharacterCore::PhysicalSize() &&
+			CompanionPointSegmentDistance(OwnerPos, DummyPos, SegmentEnd) <= CCharacterCore::PhysicalSize() * 1.15f)
+		{
+			if(pGameClient->Collision()->IntersectLine(DummyPos, OwnerPos, nullptr, nullptr) == 0)
+			{
+				*pOutHookPos = OwnerPos;
+				*pOutHooksOwner = true;
+				return true;
+			}
+		}
+	}
+
+	vec2 HitPos;
+	int TeleNr = 0;
+	const int Hit = pGameClient->Collision()->IntersectLineTeleHook(DummyPos, DummyPos + AimDir * HookLen, &HitPos, nullptr, &TeleNr);
+	if(Hit == 0 || Hit == TILE_NOHOOK || Hit == TILE_TELEINHOOK)
+		return false;
+	if(distance(DummyPos, HitPos) < 16.0f)
+		return false;
+
+	*pOutHookPos = HitPos;
+	return true;
+}
+
+bool CompanionCanHookOwnerFrom(CGameClient *pGameClient, vec2 FromPos, int OwnerCid, vec2 OwnerPos, float HookLen, vec2 *pOutAimDir)
+{
+	vec2 HookPos;
+	bool HooksOwner = false;
+	if(!CompanionResolveHookTarget(pGameClient, FromPos, OwnerPos - FromPos, HookLen, OwnerCid, OwnerPos, true, &HookPos, &HooksOwner) || !HooksOwner)
+		return false;
+	if(pOutAimDir)
+		*pOutAimDir = normalize(OwnerPos - FromPos);
+	return true;
+}
+
+bool CompanionCanHammerOwnerNow(CGameClient *pGameClient, int DummyCid, int OwnerCid, vec2 DummyPos, vec2 OwnerPos, vec2 *pOutAimDir)
+{
+	if(!pGameClient)
+		return false;
+	CCharacter *pDummyPredChar = pGameClient->m_RegularPredictedWorld.GetCharacterById(DummyCid);
+	if(!pDummyPredChar || !pDummyPredChar->CanCollide(OwnerCid))
+		return false;
+	const CCollision *pCollision = pGameClient->Collision();
+	if(!pCollision)
+		return false;
+
+	const float Prox = CCharacterCore::PhysicalSize();
+	if(distance(DummyPos, OwnerPos) > Prox * 2.65f)
+		return false;
+	const vec2 aAimPoints[] = {
+		OwnerPos,
+		OwnerPos + vec2(0.0f, Prox * 0.5f),
+		OwnerPos - vec2(0.0f, Prox * 0.5f),
+		OwnerPos + vec2(Prox * 0.35f, 0.0f),
+		OwnerPos - vec2(Prox * 0.35f, 0.0f),
+		OwnerPos + vec2(Prox * 0.22f, Prox * 0.35f),
+		OwnerPos + vec2(-Prox * 0.22f, Prox * 0.35f),
+		OwnerPos + vec2(Prox * 0.22f, -Prox * 0.35f),
+		OwnerPos + vec2(-Prox * 0.22f, -Prox * 0.35f),
+	};
+
+	for(const vec2 &AimPoint : aAimPoints)
+	{
+		vec2 Dir = AimPoint - DummyPos;
+		const float Dist = length(Dir);
+		if(Dist < 0.001f)
+			continue;
+		Dir *= 1.0f / Dist;
+		const vec2 ProbePos = DummyPos + Dir * Prox * 1.10f;
+		if(pCollision->IntersectLine(DummyPos, ProbePos, nullptr, nullptr) != 0)
+			continue;
+		for(const vec2 &TargetPoint : aAimPoints)
+		{
+			if(distance(ProbePos, TargetPoint) > Prox * 0.95f)
+				continue;
+			if(pOutAimDir)
+				*pOutAimDir = Dir;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool CompanionFindHammerAnchor(CGameClient *pGameClient, vec2 DummyPos, int DummyCid, int OwnerCid, vec2 OwnerPos, vec2 *pOutAnchor)
+{
+	if(!pGameClient || !pOutAnchor)
+		return false;
+
+	const CCollision *pCollision = pGameClient->Collision();
+	if(!pCollision)
+		return false;
+
+	const int OwnerIndex = pCollision->GetPureMapIndex(OwnerPos);
+	if(OwnerIndex < 0)
+		return false;
+
+	const int W = pCollision->GetWidth();
+	const int H = pCollision->GetHeight();
+	const int CenterX = OwnerIndex % W;
+	const int CenterY = OwnerIndex / W;
+	bool Found = false;
+	float BestScore = 1e18f;
+	vec2 BestPos = DummyPos;
+
+	for(int Radius = 0; Radius <= 6; Radius++)
+	{
+		for(int Dy = -Radius; Dy <= Radius; Dy++)
+		{
+			for(int Dx = -Radius; Dx <= Radius; Dx++)
+			{
+				if(Radius != 0 && absolute(Dx) != Radius && absolute(Dy) != Radius)
+					continue;
+
+				const int Tx = std::clamp(CenterX + Dx, 0, std::max(0, W - 1));
+				const int Ty = std::clamp(CenterY + Dy, 0, std::max(0, H - 1));
+				const vec2 Pos = vec2(Tx * 32.0f + 16.0f, Ty * 32.0f + 16.0f);
+				if(!CompanionSafeStandPos(pCollision, Pos))
+					continue;
+
+				vec2 AimDir;
+				if(!CompanionCanHammerOwnerNow(pGameClient, DummyCid, OwnerCid, Pos, OwnerPos, &AimDir))
+					continue;
+
+				float Score = distance(Pos, DummyPos);
+				Score += distance(Pos, OwnerPos) * 0.35f;
+				if(Pos.y > OwnerPos.y + 28.0f)
+					Score += 18.0f;
+				if(Pos.y < OwnerPos.y - 8.0f)
+					Score -= 8.0f;
+				if(!Found || Score < BestScore)
+				{
+					Found = true;
+					BestScore = Score;
+					BestPos = Pos;
+				}
+			}
+		}
+		if(Found)
+			break;
+	}
+
+	if(!Found)
+		return false;
+
+	*pOutAnchor = BestPos;
+	return true;
+}
+
+bool CompanionFindFollowAnchor(CGameClient *pGameClient, vec2 DummyPos, vec2 OwnerPos, vec2 OwnerVel, float FollowRadius, float TrailDistance, vec2 *pOutAnchor)
+{
+	if(!pGameClient || !pOutAnchor)
+		return false;
+
+	const CCollision *pCollision = pGameClient->Collision();
+	if(!pCollision)
+		return false;
+
+	vec2 TrailDir = length(OwnerVel) > 0.001f ? normalize(OwnerVel) : normalize(OwnerPos - DummyPos);
+	if(length(TrailDir) < 0.001f)
+		TrailDir = vec2(1.0f, 0.0f);
+	const vec2 DesiredPos = OwnerPos - TrailDir * TrailDistance;
+
+	int DesiredIndex = pCollision->GetPureMapIndex(DesiredPos);
+	if(DesiredIndex < 0)
+		DesiredIndex = pCollision->GetPureMapIndex(OwnerPos);
+	if(DesiredIndex < 0)
+		return false;
+
+	const int W = pCollision->GetWidth();
+	const int H = pCollision->GetHeight();
+	const int CenterX = DesiredIndex % W;
+	const int CenterY = DesiredIndex / W;
+	bool Found = false;
+	float BestScore = 1e18f;
+	vec2 BestPos = OwnerPos;
+
+	for(int Radius = 0; Radius <= 10; Radius++)
+	{
+		for(int Dy = -Radius; Dy <= Radius; Dy++)
+		{
+			for(int Dx = -Radius; Dx <= Radius; Dx++)
+			{
+				if(Radius != 0 && absolute(Dx) != Radius && absolute(Dy) != Radius)
+					continue;
+
+				const int Tx = std::clamp(CenterX + Dx, 0, std::max(0, W - 1));
+				const int Ty = std::clamp(CenterY + Dy, 0, std::max(0, H - 1));
+				const vec2 Pos = vec2(Tx * 32.0f + 16.0f, Ty * 32.0f + 16.0f);
+				if(!CompanionSafeStandPos(pCollision, Pos))
+					continue;
+
+				const float DistToOwner = distance(Pos, OwnerPos);
+				if(DistToOwner > FollowRadius * 1.15f)
+					continue;
+
+				float Score = CompanionAnchorTravelScore(pCollision, DummyPos, Pos);
+				Score += distance(Pos, DesiredPos) * 0.90f;
+				Score += DistToOwner * 0.18f;
+				if(DistToOwner < 28.0f)
+					Score += (28.0f - DistToOwner) * 1.6f;
+
+				if(length(Pos - OwnerPos) > 0.001f)
+				{
+					const vec2 OwnerToPos = normalize(Pos - OwnerPos);
+					Score += maximum(0.0f, dot(OwnerToPos, TrailDir)) * 28.0f;
+					Score -= maximum(0.0f, -dot(OwnerToPos, TrailDir)) * 12.0f;
+				}
+
+				if(!CompanionDangerPath(pCollision, Pos, OwnerPos) && pCollision->IntersectLine(Pos, OwnerPos, nullptr, nullptr) == 0)
+					Score -= 12.0f;
+				if(Pos.y > OwnerPos.y + 36.0f)
+					Score += 10.0f;
+
+				if(!Found || Score < BestScore)
+				{
+					Found = true;
+					BestScore = Score;
+					BestPos = Pos;
+				}
+			}
+		}
+		if(Found)
+			break;
+	}
+
+	if(!Found)
+		return false;
+
+	*pOutAnchor = BestPos;
+	return true;
+}
+
+bool CompanionFindRescueAnchor(CGameClient *pGameClient, vec2 DummyPos, int OwnerCid, vec2 OwnerPos, float HookLen, vec2 *pOutAnchor)
+{
+	if(!pGameClient || !pOutAnchor)
+		return false;
+
+	const CCollision *pCollision = pGameClient->Collision();
+	if(!pCollision)
+		return false;
+
+	const int OwnerIndex = pCollision->GetPureMapIndex(OwnerPos);
+	if(OwnerIndex < 0)
+		return false;
+
+	const int W = pCollision->GetWidth();
+	const int H = pCollision->GetHeight();
+	const int CenterX = OwnerIndex % W;
+	const int CenterY = OwnerIndex / W;
+	bool Found = false;
+	float BestScore = 1e18f;
+	vec2 BestPos = DummyPos;
+
+	for(int Radius = 0; Radius <= 8; Radius++)
+	{
+		for(int Dy = -Radius; Dy <= Radius; Dy++)
+		{
+			for(int Dx = -Radius; Dx <= Radius; Dx++)
+			{
+				if(Radius != 0 && absolute(Dx) != Radius && absolute(Dy) != Radius)
+					continue;
+
+				const int Tx = std::clamp(CenterX + Dx, 0, std::max(0, W - 1));
+				const int Ty = std::clamp(CenterY + Dy, 0, std::max(0, H - 1));
+				const vec2 Pos = vec2(Tx * 32.0f + 16.0f, Ty * 32.0f + 16.0f);
+				if(!CompanionSafeStandPos(pCollision, Pos))
+					continue;
+
+				vec2 AimDir;
+				if(!CompanionCanHookOwnerFrom(pGameClient, Pos, OwnerCid, OwnerPos, HookLen, &AimDir))
+					continue;
+
+				float Score = distance(Pos, DummyPos);
+				Score += maximum(0.0f, 48.0f - distance(Pos, OwnerPos)) * 0.8f;
+				if(Pos.y < OwnerPos.y)
+					Score -= 20.0f;
+				if(Found && Score >= BestScore)
+					continue;
+				BestScore = Score;
+				BestPos = Pos;
+				Found = true;
+			}
+		}
+	}
+
+	if(!Found)
+		return false;
+	*pOutAnchor = BestPos;
+	return true;
+}
+
+constexpr int COMPANION_WAR_GROUP_ENEMY = 1;
+constexpr int COMPANION_WAR_GROUP_TEAM = 2;
+
+bool CompanionWarGroupMatch(CGameClient *pGameClient, int ClientId, int GroupIndex)
+{
+	if(!pGameClient || ClientId < 0 || ClientId >= MAX_CLIENTS || GroupIndex < 0)
+		return false;
+	const std::vector<char> &vMatches = pGameClient->m_WarList.GetWarData(ClientId).m_WarGroupMatches;
+	return GroupIndex < (int)vMatches.size() && vMatches[GroupIndex];
+}
+
+bool CompanionFindFightTarget(CGameClient *pGameClient, int DummyCid, int OwnerCid, vec2 DummyPos, vec2 OwnerPos, float MaxDummyDist, float MaxOwnerDist, int *pOutTargetCid, vec2 *pOutTargetPos)
+{
+	if(!pGameClient || !pOutTargetCid || !pOutTargetPos)
+		return false;
+
+	const CCollision *pCollision = pGameClient->Collision();
+	CCharacter *pDummyChar = pGameClient->m_RegularPredictedWorld.GetCharacterById(DummyCid);
+	if(!pCollision || !pDummyChar)
+		return false;
+
+	bool Found = false;
+	float BestScore = 1e18f;
+	int BestCid = -1;
+	vec2 BestPos = DummyPos;
+
+	for(int ClientId = 0; ClientId < MAX_CLIENTS; ClientId++)
+	{
+		if(ClientId == DummyCid || ClientId == OwnerCid)
+			continue;
+
+		CCharacter *pTargetChar = pGameClient->m_RegularPredictedWorld.GetCharacterById(ClientId);
+		if(!pTargetChar || !pDummyChar->CanCollide(ClientId))
+			continue;
+		if(pTargetChar->m_FreezeTime > 0 || pTargetChar->Core()->m_FreezeEnd != 0 || pTargetChar->Core()->m_IsInFreeze || pTargetChar->Core()->m_DeepFrozen)
+			continue;
+
+		const vec2 TargetPos = pTargetChar->GetPos();
+		const float DistDummy = distance(DummyPos, TargetPos);
+		const float DistOwner = distance(OwnerPos, TargetPos);
+		if(DistDummy > MaxDummyDist || DistOwner > MaxOwnerDist)
+			continue;
+		const bool IsWarEnemy = CompanionWarGroupMatch(pGameClient, ClientId, COMPANION_WAR_GROUP_ENEMY);
+		const bool IsWarTeammate = CompanionWarGroupMatch(pGameClient, ClientId, COMPANION_WAR_GROUP_TEAM);
+		const bool SameTeamAsOwner = pGameClient->m_Teams.SameTeam(OwnerCid, ClientId);
+		if(g_Config.m_ClZzCompanionNoAggroTeam && IsWarTeammate)
+			continue;
+		if(g_Config.m_ClZzCompanionHitOnlyWars && !IsWarEnemy)
+			continue;
+		if(pCollision->IntersectLine(DummyPos, TargetPos, nullptr, nullptr) != 0)
+			continue;
+		if(CompanionDangerPath(pCollision, DummyPos, TargetPos) && DistDummy > 96.0f)
+			continue;
+
+		float Score = DistDummy + DistOwner * 0.30f;
+		if(SameTeamAsOwner)
+			Score += 100.0f;
+		if(IsWarTeammate)
+			Score += 220.0f;
+		if(IsWarEnemy)
+			Score -= 45.0f;
+		if(pGameClient->m_aClients[ClientId].m_Friend)
+			Score += 140.0f;
+		if(!Found || Score < BestScore)
+		{
+			Found = true;
+			BestScore = Score;
+			BestCid = ClientId;
+			BestPos = TargetPos;
+		}
+	}
+
+	if(!Found)
+		return false;
+
+	*pOutTargetCid = BestCid;
+	*pOutTargetPos = BestPos;
+	return true;
+}
+
+bool CompanionFindRescueTeammate(CGameClient *pGameClient, int DummyCid, int OwnerCid, vec2 DummyPos, vec2 OwnerPos, float MaxDummyDist, float MaxOwnerDist, int *pOutTargetCid, vec2 *pOutTargetPos)
+{
+	if(!pGameClient || !pOutTargetCid || !pOutTargetPos)
+		return false;
+
+	const CCollision *pCollision = pGameClient->Collision();
+	CCharacter *pDummyChar = pGameClient->m_RegularPredictedWorld.GetCharacterById(DummyCid);
+	if(!pCollision || !pDummyChar)
+		return false;
+
+	bool Found = false;
+	float BestScore = 1e18f;
+	int BestCid = -1;
+	vec2 BestPos = DummyPos;
+
+	for(int ClientId = 0; ClientId < MAX_CLIENTS; ClientId++)
+	{
+		if(ClientId == DummyCid || ClientId == OwnerCid)
+			continue;
+		const bool IsWarTeammate = CompanionWarGroupMatch(pGameClient, ClientId, COMPANION_WAR_GROUP_TEAM);
+		if(!IsWarTeammate)
+			continue;
+
+		CCharacter *pTargetChar = pGameClient->m_RegularPredictedWorld.GetCharacterById(ClientId);
+		if(!pTargetChar || !pDummyChar->CanCollide(ClientId))
+			continue;
+
+		const vec2 TargetPos = pTargetChar->GetPos();
+		const float DistDummy = distance(DummyPos, TargetPos);
+		const float DistOwner = distance(OwnerPos, TargetPos);
+		if(DistDummy > MaxDummyDist || DistOwner > MaxOwnerDist)
+			continue;
+
+		const bool Frozen = pTargetChar->m_FreezeTime > 0 || pTargetChar->Core()->m_FreezeEnd != 0 || pTargetChar->Core()->m_IsInFreeze || pTargetChar->Core()->m_DeepFrozen;
+		const bool DangerNow = CompanionCharacterDanger(pCollision, pTargetChar);
+		const int DangerTick = CompanionPredictDangerTick(pGameClient, ClientId, 14, nullptr);
+		const bool DangerSoon = DangerTick < 11;
+		if(!Frozen && !DangerNow && !DangerSoon)
+			continue;
+
+		float Score = DistDummy + DistOwner * 0.45f;
+		if(Frozen)
+			Score -= 180.0f;
+		if(DangerNow)
+			Score -= 95.0f;
+		if(DangerSoon)
+			Score -= (float)(11 - DangerTick) * 22.0f;
+		if(pCollision->IntersectLine(DummyPos, TargetPos, nullptr, nullptr) != 0)
+			Score += Frozen ? 22.0f : 60.0f;
+		if(!CompanionDangerPath(pCollision, TargetPos, OwnerPos))
+			Score -= 16.0f;
+
+		if(!Found || Score < BestScore)
+		{
+			Found = true;
+			BestScore = Score;
+			BestCid = ClientId;
+			BestPos = TargetPos;
+		}
+	}
+
+	if(!Found)
+		return false;
+
+	*pOutTargetCid = BestCid;
+	*pOutTargetPos = BestPos;
+	return true;
+}
+
+bool CompanionIsNarrowPassageAt(const CCollision *pCollision, vec2 Pos)
+{
+	if(!pCollision)
+		return false;
+	const float Side = CCharacterCore::PhysicalSize() * 1.05f;
+	const vec2 Left = Pos + vec2(-Side, 0.0f);
+	const vec2 Right = Pos + vec2(Side, 0.0f);
+	const bool BlockLeft = pCollision->IntersectLine(Pos, Left, nullptr, nullptr) != 0;
+	const bool BlockRight = pCollision->IntersectLine(Pos, Right, nullptr, nullptr) != 0;
+	return BlockLeft && BlockRight;
+}
+
+float CompanionGoresVerticalLaneScore(const CCollision *pCollision, vec2 Pos)
+{
+	if(!pCollision)
+		return 0.0f;
+
+	auto IsBlockedOrDanger = [&](vec2 ProbePos) {
+		const int Index = pCollision->GetPureMapIndex(ProbePos);
+		if(Index < 0)
+			return true;
+		const int Tile = pCollision->GetTileIndex(Index);
+		const int Front = pCollision->GetFrontTileIndex(Index);
+		if(Tile == TILE_SOLID || Tile == TILE_NOHOOK || Front == TILE_SOLID || Front == TILE_NOHOOK)
+			return true;
+		return CompanionDangerIndex(pCollision, Index);
+	};
+
+	float UpClear = 0.0f;
+	float DownClear = 0.0f;
+	for(int Step = 1; Step <= 6; Step++)
+	{
+		const vec2 Probe = Pos + vec2(0.0f, -(float)Step * 16.0f);
+		if(IsBlockedOrDanger(Probe))
+			break;
+		UpClear += 16.0f;
+	}
+	for(int Step = 1; Step <= 6; Step++)
+	{
+		const vec2 Probe = Pos + vec2(0.0f, (float)Step * 16.0f);
+		if(IsBlockedOrDanger(Probe))
+			break;
+		DownClear += 16.0f;
+	}
+
+	const float MiddleRoom = minimum(UpClear, DownClear);
+	const float SlightUpperBias = maximum(0.0f, UpClear - DownClear);
+	return MiddleRoom * 0.34f + SlightUpperBias * 0.12f;
+}
+
+bool CompanionGoresPassablePos(const CCollision *pCollision, vec2 Pos)
+{
+	if(!pCollision)
+		return false;
+	const int Index = pCollision->GetPureMapIndex(Pos);
+	if(Index < 0)
+		return false;
+	if(CompanionDangerIndex(pCollision, Index))
+		return false;
+	const int Tile = pCollision->GetTileIndex(Index);
+	const int Front = pCollision->GetFrontTileIndex(Index);
+	if(Tile == TILE_SOLID || Tile == TILE_NOHOOK || Front == TILE_SOLID || Front == TILE_NOHOOK)
+		return false;
+	return true;
+}
+
+bool CompanionBuildGoresPathStep(const CCollision *pCollision, vec2 StartPos, vec2 GoalPos, vec2 OwnerPos, float MinDist, float MaxDist, vec2 *pOutStep)
+{
+	if(!pCollision || !pOutStep)
+		return false;
+
+	const int StartIndex = pCollision->GetPureMapIndex(StartPos);
+	if(StartIndex < 0)
+		return false;
+
+	const int W = pCollision->GetWidth();
+	const int H = pCollision->GetHeight();
+	const int StartX = StartIndex % W;
+	const int StartY = StartIndex / W;
+	const int RadiusTiles = 6; // 13x13 search box around dummy
+	const int MinX = std::max(0, StartX - RadiusTiles);
+	const int MaxX = std::min(W - 1, StartX + RadiusTiles);
+	const int MinY = std::max(0, StartY - RadiusTiles);
+	const int MaxY = std::min(H - 1, StartY + RadiusTiles);
+	const int BoxW = MaxX - MinX + 1;
+	const int BoxH = MaxY - MinY + 1;
+	if(BoxW <= 0 || BoxH <= 0)
+		return false;
+
+	auto LocalIndex = [&](int X, int Y) {
+		return (Y - MinY) * BoxW + (X - MinX);
+	};
+	auto TileCenter = [&](int X, int Y) {
+		return vec2(X * 32.0f + 16.0f, Y * 32.0f + 16.0f);
+	};
+	auto Passable = [&](int X, int Y) {
+		if(X < MinX || X > MaxX || Y < MinY || Y > MaxY)
+			return false;
+		return CompanionGoresPassablePos(pCollision, TileCenter(X, Y));
+	};
+
+	if(!Passable(StartX, StartY))
+		return false;
+
+	const int StartLocal = LocalIndex(StartX, StartY);
+	std::vector<int> vParent(BoxW * BoxH, -1);
+	std::vector<int> vDist(BoxW * BoxH, 0);
+	std::vector<int> vQueue;
+	vQueue.reserve(BoxW * BoxH);
+	vParent[StartLocal] = StartLocal;
+	vQueue.push_back(StartLocal);
+	size_t Head = 0;
+
+	float BestScore = 1e18f;
+	int BestLocal = StartLocal;
+	const float StartGoalDist = distance(StartPos, GoalPos);
+	const float MinDistClamped = std::max(0.0f, MinDist);
+	const float MaxDistClamped = std::max(MinDistClamped, MaxDist);
+
+	while(Head < vQueue.size())
+	{
+		const int Cur = vQueue[Head++];
+		const int LocalX = Cur % BoxW;
+		const int LocalY = Cur / BoxW;
+		const int X = MinX + LocalX;
+		const int Y = MinY + LocalY;
+		const vec2 Pos = TileCenter(X, Y);
+
+		const float GoalDist = distance(Pos, GoalPos);
+		const float DistToOwner = distance(Pos, OwnerPos);
+		float BandPenalty = 0.0f;
+		if(DistToOwner < MinDistClamped)
+			BandPenalty = MinDistClamped - DistToOwner;
+		else if(DistToOwner > MaxDistClamped)
+			BandPenalty = DistToOwner - MaxDistClamped;
+		const float Progress = StartGoalDist - GoalDist;
+		const bool AirNode = !CompanionIsGrounded(pCollision, Pos);
+		const float LaneScore = CompanionGoresVerticalLaneScore(pCollision, Pos);
+
+		float Score = GoalDist * 1.00f + BandPenalty * 2.90f + (float)vDist[Cur] * 11.0f;
+		Score -= Progress * 0.70f;
+		Score -= AirNode ? 14.0f : 0.0f;
+		Score -= LaneScore;
+		if(Pos.y > OwnerPos.y + 56.0f)
+			Score += 145.0f;
+		if(Pos.y > OwnerPos.y + 96.0f)
+			Score += 220.0f;
+		if(CompanionDangerPos(pCollision, Pos + vec2(0.0f, 18.0f)))
+			Score += 70.0f;
+
+		if(Score < BestScore)
+		{
+			BestScore = Score;
+			BestLocal = Cur;
+		}
+
+		static const int s_aDx[4] = {1, -1, 0, 0};
+		static const int s_aDy[4] = {0, 0, 1, -1};
+		for(int Dir = 0; Dir < 4; Dir++)
+		{
+			const int Nx = X + s_aDx[Dir];
+			const int Ny = Y + s_aDy[Dir];
+			if(!Passable(Nx, Ny))
+				continue;
+			const int Next = LocalIndex(Nx, Ny);
+			if(vParent[Next] != -1)
+				continue;
+			vParent[Next] = Cur;
+			vDist[Next] = vDist[Cur] + 1;
+			vQueue.push_back(Next);
+		}
+	}
+
+	if(BestLocal == StartLocal)
+	{
+		*pOutStep = StartPos;
+		return true;
+	}
+
+	std::vector<int> vPath;
+	for(int Cur = BestLocal;; Cur = vParent[Cur])
+	{
+		vPath.push_back(Cur);
+		if(Cur == StartLocal)
+			break;
+	}
+	std::reverse(vPath.begin(), vPath.end());
+	if(vPath.size() < 2)
+		return false;
+
+	const int StepLocal = vPath[1];
+	const int StepX = MinX + (StepLocal % BoxW);
+	const int StepY = MinY + (StepLocal / BoxW);
+	*pOutStep = TileCenter(StepX, StepY);
+	return true;
+}
+
+bool CompanionCanReachGoresTarget(const CCollision *pCollision, vec2 DummyPos, vec2 TargetPos)
+{
+	if(!pCollision)
+		return false;
+	if(pCollision->IntersectLine(DummyPos, TargetPos, nullptr, nullptr) == 0 && !CompanionDangerPath(pCollision, DummyPos, TargetPos))
+		return true;
+	vec2 StepPos;
+	if(CompanionBuildPathStep(pCollision, DummyPos, TargetPos, &StepPos))
+		return true;
+	if(CompanionFindLocalViaPos(pCollision, DummyPos, TargetPos, &StepPos))
+		return true;
+	return false;
+}
+
+bool CompanionRescueStaysUnfrozenAfterTicks(CGameClient *pGameClient, int DummyCid, int TargetCid, const CNetObj_PlayerInput &Input, int SimTicks, int TailTicks)
+{
+	if(!pGameClient || DummyCid < 0 || TargetCid < 0)
+		return false;
+
+	CGameWorld SimWorld;
+	SimWorld.CopyWorld(&pGameClient->m_RegularPredictedWorld);
+	const CCollision *pCollision = SimWorld.Collision();
+	CCharacter *pTargetStart = SimWorld.GetCharacterById(TargetCid);
+	if(!pCollision || !pTargetStart)
+		return false;
+
+	const bool StartedFrozen = CompanionCharacterFrozen(pTargetStart);
+	bool BecameUnfrozen = !StartedFrozen;
+	const int TotalTicks = std::max(1, SimTicks) + std::max(0, TailTicks);
+	for(int Tick = 0; Tick < TotalTicks; Tick++)
+	{
+		CCharacter *pDummy = SimWorld.GetCharacterById(DummyCid);
+		CCharacter *pTarget = SimWorld.GetCharacterById(TargetCid);
+		if(!pDummy || !pTarget)
+			return false;
+
+		pDummy->ResetInput();
+		pDummy->SetInput(&Input);
+		SimWorld.Tick();
+
+		pTarget = SimWorld.GetCharacterById(TargetCid);
+		if(!pTarget)
+			return false;
+
+		const bool FrozenNow = CompanionCharacterFrozen(pTarget);
+		if(Tick < SimTicks && !FrozenNow)
+			BecameUnfrozen = true;
+		if(Tick >= SimTicks && FrozenNow)
+			return false;
+		if(Tick >= SimTicks && CompanionCharacterDanger(pCollision, pTarget))
+			return false;
+	}
+
+	return BecameUnfrozen;
+}
+
+bool CompanionFindGoresRescueTarget(CGameClient *pGameClient, int DummyCid, int MainOwnerCid, vec2 DummyPos, vec2 MainOwnerPos, float MaxDummyDist, float MaxOwnerDist, int *pOutTargetCid, vec2 *pOutTargetPos)
+{
+	if(!pGameClient || !pOutTargetCid || !pOutTargetPos)
+		return false;
+
+	const CCollision *pCollision = pGameClient->Collision();
+	CCharacter *pDummyChar = pGameClient->m_RegularPredictedWorld.GetCharacterById(DummyCid);
+	if(!pCollision || !pDummyChar)
+		return false;
+
+	bool Found = false;
+	float BestScore = 1e18f;
+	int BestCid = MainOwnerCid;
+	vec2 BestPos = MainOwnerPos;
+	const float CloseRescueDist = minimum(MaxDummyDist, 5.0f * 32.0f);
+
+	for(int ClientId = 0; ClientId < MAX_CLIENTS; ClientId++)
+	{
+		if(ClientId == DummyCid)
+			continue;
+
+		CCharacter *pTargetChar = pGameClient->m_RegularPredictedWorld.GetCharacterById(ClientId);
+		if(!pTargetChar || !pDummyChar->CanCollide(ClientId))
+			continue;
+
+		const vec2 TargetPos = pTargetChar->GetPos();
+		const float DistDummy = distance(DummyPos, TargetPos);
+		const float DistOwner = distance(MainOwnerPos, TargetPos);
+		if(DistDummy > CloseRescueDist || DistOwner > MaxOwnerDist)
+			continue;
+		if(!CompanionCanReachGoresTarget(pCollision, DummyPos, TargetPos))
+			continue;
+
+		const bool Frozen = CompanionCharacterFrozen(pTargetChar);
+		const bool DangerNow = CompanionCharacterDanger(pCollision, pTargetChar);
+		const int DangerTick = CompanionPredictDangerTick(pGameClient, ClientId, 14, nullptr);
+		const bool DangerSoon = DangerTick < 12;
+		const bool MainOwnerAlive = ClientId == MainOwnerCid && !Frozen && !DangerNow;
+		if(MainOwnerAlive)
+			continue;
+		if(!Frozen && !DangerNow && !DangerSoon)
+			continue;
+
+		float Score = DistDummy + DistOwner * 0.35f;
+		if(ClientId == MainOwnerCid)
+			Score -= 1800.0f;
+		else
+			Score += 55.0f;
+		if(Frozen)
+			Score -= 260.0f;
+		if(DangerNow)
+			Score -= 130.0f;
+		if(DangerSoon)
+			Score -= (float)(12 - DangerTick) * 24.0f;
+		if(pCollision->IntersectLine(DummyPos, TargetPos, nullptr, nullptr) != 0)
+			Score += Frozen ? 32.0f : 85.0f;
+		if(CompanionDangerPath(pCollision, DummyPos, TargetPos))
+			Score += 50.0f;
+
+		vec2 RescueAim(0.0f, -1.0f);
+		if(CompanionCanHammerOwnerNow(pGameClient, DummyCid, ClientId, DummyPos, TargetPos, &RescueAim))
+			Score -= 90.0f;
+		else if(CompanionCanHookOwnerFrom(pGameClient, DummyPos, ClientId, TargetPos, CompanionHookLengthForCid(pGameClient, DummyCid), &RescueAim))
+			Score += Frozen ? -45.0f : 120.0f;
+
+		if(!Found || Score < BestScore)
+		{
+			Found = true;
+			BestScore = Score;
+			BestCid = ClientId;
+			BestPos = TargetPos;
+		}
+	}
+
+	if(!Found)
+		return false;
+
+	*pOutTargetCid = BestCid;
+	*pOutTargetPos = BestPos;
+	return true;
+}
+
+bool CompanionSimulateFightInput(CGameClient *pGameClient, int DummyCid, int TargetCid, const CNetObj_PlayerInput &Input, int Ticks, float HookLen, SCompanionFightEval *pEval)
+{
+	if(!pGameClient || !pEval)
+		return false;
+
+	CGameWorld SimWorld;
+	SimWorld.CopyWorld(&pGameClient->m_RegularPredictedWorld);
+	const CCollision *pCollision = SimWorld.Collision();
+	if(!pCollision)
+		return false;
+
+	for(int Tick = 0; Tick < Ticks; Tick++)
+	{
+		CCharacter *pDummy = SimWorld.GetCharacterById(DummyCid);
+		CCharacter *pTarget = SimWorld.GetCharacterById(TargetCid);
+		if(!pDummy || !pTarget)
+			return false;
+
+		const vec2 PrevDummyPos = pDummy->GetPos();
+		const vec2 PrevTargetPos = pTarget->GetPos();
+
+		pDummy->ResetInput();
+		pDummy->SetInput(&Input);
+
+		SimWorld.Tick();
+
+		pDummy = SimWorld.GetCharacterById(DummyCid);
+		pTarget = SimWorld.GetCharacterById(TargetCid);
+		if(!pDummy || !pTarget)
+			return false;
+
+		if(pDummy->Core()->HookedPlayer() == TargetCid)
+			pEval->m_HookedTarget = true;
+		if(pDummy->Core()->m_HookState == HOOK_GRABBED && pDummy->Core()->HookedPlayer() == -1)
+			pEval->m_HookedGround = true;
+
+		pEval->m_DummyFinalPos = pDummy->GetPos();
+		pEval->m_TargetFinalPos = pTarget->GetPos();
+		if(CompanionCharacterDanger(pCollision, pDummy) || CompanionDangerPath(pCollision, PrevDummyPos, pDummy->GetPos()))
+			pEval->m_DummyDangerEnd = true;
+
+		(void)PrevTargetPos;
+	}
+
+	pEval->m_DummySafeEnd = CompanionSafeStandPos(pCollision, pEval->m_DummyFinalPos);
+	vec2 AimDir;
+	pEval->m_CanHammerTargetEnd = CompanionCanHammerOwnerNow(pGameClient, DummyCid, TargetCid, pEval->m_DummyFinalPos, pEval->m_TargetFinalPos, &AimDir);
+	pEval->m_CanHookTargetEnd = CompanionCanHookOwnerFrom(pGameClient, pEval->m_DummyFinalPos, TargetCid, pEval->m_TargetFinalPos, HookLen, &AimDir);
+	return true;
+}
+
+bool CompanionBuildFightInput(CGameClient *pGameClient, int DummyCid, int OwnerCid, CNetObj_PlayerInput &Out)
+{
+	if(!pGameClient)
+		return false;
+
+	const CCollision *pCollision = pGameClient->Collision();
+	CCharacter *pDummyChar = pGameClient->m_RegularPredictedWorld.GetCharacterById(DummyCid);
+	CCharacter *pOwnerChar = pGameClient->m_RegularPredictedWorld.GetCharacterById(OwnerCid);
+	if(!pCollision || !pDummyChar || !pOwnerChar)
+		return false;
+
+	const vec2 DummyPos = pDummyChar->GetPos();
+	const vec2 OwnerPos = pOwnerChar->GetPos();
+	const bool DummySafeNow = CompanionSafeStandPos(pCollision, DummyPos);
+	const vec2 DummyVel = pDummyChar->Core()->m_Vel;
+
+	int TargetCid = -1;
+	vec2 TargetPos;
+	if(!CompanionFindFightTarget(pGameClient, DummyCid, OwnerCid, DummyPos, OwnerPos, 420.0f, 480.0f, &TargetCid, &TargetPos))
+		return false;
+	CCharacter *pTargetChar = pGameClient->m_RegularPredictedWorld.GetCharacterById(TargetCid);
+	if(!pTargetChar)
+		return false;
+
+	const vec2 AimToTarget = TargetPos - DummyPos;
+	if(length(AimToTarget) < 0.001f)
+		return false;
+
+	auto OwnerWouldBeHit = [&](vec2 ToPos, float Radius) {
+		if(distance(DummyPos, OwnerPos) >= distance(DummyPos, ToPos) - 4.0f)
+			return false;
+		return CompanionPointSegmentDistance(OwnerPos, DummyPos, ToPos) <= Radius;
+	};
+
+	const float HookLen = CompanionHookLengthForCid(pGameClient, DummyCid);
+	const bool HammerReady = pDummyChar->GetReloadTimer() <= 0 && !pDummyChar->HammerHitDisabled();
+	vec2 HammerAimDir(0.0f, -1.0f);
+	const bool CanHammerTarget = HammerReady && CompanionCanHammerOwnerNow(pGameClient, DummyCid, TargetCid, DummyPos, TargetPos, &HammerAimDir);
+	vec2 HookAimDir(0.0f, -1.0f);
+	const bool CanHookTarget = CompanionCanHookOwnerFrom(pGameClient, DummyPos, TargetCid, TargetPos, HookLen, &HookAimDir);
+	const int FightDir = fabsf(TargetPos.x - DummyPos.x) > 10.0f ? (TargetPos.x > DummyPos.x ? 1 : -1) : 0;
+	const bool TargetAboveDummy = TargetPos.y < DummyPos.y - 12.0f;
+	const bool DummyAboveTarget = DummyPos.y < TargetPos.y - 12.0f;
+	const bool VerticallyStacked = fabsf(TargetPos.x - DummyPos.x) < CCharacterCore::PhysicalSize() * 0.92f;
+	const bool DummyGrounded = CompanionIsGrounded(pCollision, DummyPos);
+	const bool TargetGrounded = CompanionIsGrounded(pCollision, TargetPos);
+	const vec2 TargetVel = pTargetChar->Core()->m_Vel;
+	const float Prox = CCharacterCore::PhysicalSize();
+	const float XGapNow = fabsf(TargetPos.x - DummyPos.x);
+	const bool TargetNotBelowDummy = TargetPos.y <= DummyPos.y + Prox * 0.22f;
+	const bool TargetStillOnGround = TargetGrounded && fabsf(TargetVel.x) < 0.65f && fabsf(TargetVel.y) < 1.20f;
+	const bool TargetHookingDummyNow = pTargetChar->Core()->HookedPlayer() == DummyCid;
+	const bool HammerHeightAllowed = CanHammerTarget && TargetNotBelowDummy;
+	const bool JumpHammerBumpWindow = HammerHeightAllowed && DummyGrounded && TargetPos.y < DummyPos.y - 4.0f && XGapNow < Prox * 0.92f && !OwnerWouldBeHit(TargetPos, Prox * 1.05f);
+	const bool ForceStandJumpForHeight = DummyGrounded && TargetGrounded && TargetPos.y <= DummyPos.y + 20.0f;
+	const bool WantJump = TargetPos.y < DummyPos.y - 22.0f || DummyVel.y > 6.5f || (TargetAboveDummy && !DummyGrounded) || ForceStandJumpForHeight;
+	int LateralFightDir = CompanionChooseLateralDir(pCollision, DummyPos, TargetPos, FightDir, (TargetAboveDummy || ForceStandJumpForHeight) && DummyGrounded && VerticallyStacked);
+	if(LateralFightDir == 0)
+		LateralFightDir = FightDir;
+
+	auto BuildInput = [&](int Direction, bool Jump, bool Hook, bool FireHammer, vec2 AimDir) {
+		CNetObj_PlayerInput Input = pGameClient->m_DummyInput;
+		Input.m_PlayerFlags = pGameClient->m_DummyInput.m_PlayerFlags;
+		Input.m_Direction = std::clamp(Direction, -1, 1);
+		Input.m_Jump = Jump ? 1 : 0;
+		Input.m_Hook = Hook ? 1 : 0;
+		Input.m_WantedWeapon = WEAPON_HAMMER + 1;
+		Input.m_NextWeapon = 0;
+		Input.m_PrevWeapon = 0;
+		AimDir = length(AimDir) > 0.001f ? normalize(AimDir) : vec2(0.0f, -1.0f);
+		Input.m_TargetX = round_to_int(AimDir.x * 1000.0f);
+		Input.m_TargetY = round_to_int(AimDir.y * 1000.0f);
+		if(Input.m_TargetX == 0 && Input.m_TargetY == 0)
+			Input.m_TargetY = -1;
+		if(FireHammer)
+		{
+			int Fire = pGameClient->m_DummyInput.m_Fire;
+			Fire = (Fire + 2) | 1;
+			Fire &= INPUT_STATE_MASK;
+			Input.m_Fire = Fire;
+		}
+		else
+		{
+			Input.m_Fire = 0;
+		}
+		return Input;
+	};
+
+	if(JumpHammerBumpWindow)
+	{
+		const int JumpHammerDir = LateralFightDir != 0 ? LateralFightDir : FightDir;
+		Out = BuildInput(JumpHammerDir, true, false, true, HammerAimDir);
+		return true;
+	}
+
+	if(DummyCid >= 0 && DummyCid < MAX_CLIENTS)
+	{
+		static SCompanionStandFightComboState s_aStandCombo[MAX_CLIENTS];
+		SCompanionStandFightComboState &Combo = s_aStandCombo[DummyCid];
+		const int FightTick = pGameClient->Client()->GameTick(!g_Config.m_ClDummy);
+		auto ResetCombo = [&](bool KeepTick = true) {
+			Combo.m_TargetCid = -1;
+			Combo.m_Phase = COMPANION_STAND_COMBO_NONE;
+			Combo.m_HoldDir = 0;
+			Combo.m_PhaseTicks = 0;
+			Combo.m_LastGameTick = KeepTick ? FightTick : -1;
+		};
+
+		if(Combo.m_LastGameTick >= 0 && FightTick - Combo.m_LastGameTick > 2)
+			ResetCombo();
+		Combo.m_LastGameTick = FightTick;
+
+		if(Combo.m_TargetCid != TargetCid)
+			ResetCombo();
+
+		const bool ComboInvalid = TargetHookingDummyNow || CompanionCharacterDanger(pCollision, pDummyChar) || !DummySafeNow || distance(DummyPos, TargetPos) > HookLen * 0.95f;
+		if(ComboInvalid)
+			ResetCombo();
+
+		const bool CanStartCombo = Combo.m_Phase == COMPANION_STAND_COMBO_NONE &&
+			TargetStillOnGround &&
+			DummyGrounded &&
+			CanHookTarget &&
+			!OwnerWouldBeHit(TargetPos, Prox * 1.15f) &&
+			XGapNow > Prox * 0.35f &&
+			XGapNow < Prox * 2.30f &&
+			fabsf(TargetPos.y - DummyPos.y) < Prox * 1.10f;
+		if(CanStartCombo)
+		{
+			Combo.m_TargetCid = TargetCid;
+			Combo.m_Phase = COMPANION_STAND_COMBO_PULL;
+			Combo.m_HoldDir = FightDir != 0 ? FightDir : (TargetPos.x >= DummyPos.x ? 1 : -1);
+			Combo.m_PhaseTicks = 0;
+		}
+
+		if(Combo.m_Phase != COMPANION_STAND_COMBO_NONE)
+		{
+			Combo.m_PhaseTicks++;
+			if(Combo.m_PhaseTicks > 28)
+			{
+				ResetCombo();
+			}
+			else if(Combo.m_Phase == COMPANION_STAND_COMBO_PULL)
+			{
+				const bool TargetLifted = !TargetGrounded || TargetPos.y < DummyPos.y - 4.0f;
+				const bool TargetAboveUs = TargetPos.y < DummyPos.y - 1.0f;
+				const bool TargetRoughlyAbove = XGapNow < Prox * 1.08f;
+				if(TargetLifted && TargetRoughlyAbove)
+				{
+					Combo.m_Phase = COMPANION_STAND_COMBO_RELEASE;
+					Combo.m_PhaseTicks = 0;
+				}
+				if(HammerHeightAllowed && TargetAboveUs && XGapNow < Prox * 0.96f && !OwnerWouldBeHit(TargetPos, Prox * 1.05f))
+				{
+					Out = BuildInput(Combo.m_HoldDir, false, false, true, HammerAimDir);
+					ResetCombo();
+					return true;
+				}
+				if(CanHookTarget && !OwnerWouldBeHit(TargetPos, Prox * 1.15f))
+				{
+					const bool KeepJump = DummyGrounded && Combo.m_PhaseTicks <= 2;
+					Out = BuildInput(Combo.m_HoldDir, KeepJump, true, false, HookAimDir);
+					return true;
+				}
+				ResetCombo();
+			}
+			else if(Combo.m_Phase == COMPANION_STAND_COMBO_RELEASE)
+			{
+				const bool SlightlyAbove = TargetPos.y < DummyPos.y - 2.0f;
+				if(HammerHeightAllowed && SlightlyAbove && XGapNow < Prox * 1.08f && !OwnerWouldBeHit(TargetPos, Prox * 1.05f))
+				{
+					Out = BuildInput(0, false, false, true, HammerAimDir);
+					ResetCombo();
+					return true;
+				}
+				if(CanHookTarget && !OwnerWouldBeHit(TargetPos, Prox * 1.15f) && Combo.m_PhaseTicks < 8)
+				{
+					Out = BuildInput(0, false, true, false, HookAimDir);
+					return true;
+				}
+				if(Combo.m_PhaseTicks < 5)
+				{
+					Out = BuildInput(0, false, false, false, AimToTarget);
+					return true;
+				}
+				ResetCombo();
+			}
+		}
+	}
+
+	struct SFightCandidate
+	{
+		CNetObj_PlayerInput m_Input;
+		float m_Bias = 0.0f;
+		bool m_UsesHammer = false;
+	};
+	std::vector<SFightCandidate> vCandidates;
+	vCandidates.reserve(24);
+	auto PushCandidate = [&](const CNetObj_PlayerInput &Input, float Bias, bool UsesHammer) {
+		for(const SFightCandidate &Existing : vCandidates)
+		{
+			if(Existing.m_Input.m_Direction != Input.m_Direction || Existing.m_Input.m_Jump != Input.m_Jump || Existing.m_Input.m_Hook != Input.m_Hook)
+				continue;
+			if(((Existing.m_Input.m_Fire & 1) != 0) != ((Input.m_Fire & 1) != 0))
+				continue;
+			const vec2 ExistingAim((float)Existing.m_Input.m_TargetX, (float)Existing.m_Input.m_TargetY);
+			const vec2 NewAim((float)Input.m_TargetX, (float)Input.m_TargetY);
+			if(distance(ExistingAim, NewAim) < 18.0f)
+				return;
+		}
+		vCandidates.push_back({Input, Bias, UsesHammer});
+	};
+
+	auto AddBlockHookCandidate = [&](vec2 AimDir, float Bias, bool PreferJump) {
+		vec2 HookPos;
+		bool HooksTarget = false;
+		if(!CompanionResolveHookTarget(pGameClient, DummyPos, AimDir, HookLen, TargetCid, TargetPos, false, &HookPos, &HooksTarget) || HooksTarget)
+			return;
+		if(CompanionDangerPos(pCollision, HookPos) || CompanionDangerPos(pCollision, HookPos + vec2(0.0f, 14.0f)) || CompanionDangerPos(pCollision, HookPos - vec2(0.0f, 14.0f)))
+			return;
+		if(OwnerWouldBeHit(HookPos, CCharacterCore::PhysicalSize() * 0.95f))
+			return;
+		const float HookDist = distance(DummyPos, HookPos);
+		if(HookDist < 18.0f || HookDist > HookLen + 4.0f)
+			return;
+		if(DummySafeNow && HookPos.y > DummyPos.y + 26.0f)
+			return;
+		if(HookPos.y < DummyPos.y - 24.0f && CompanionDangerPath(pCollision, DummyPos, HookPos))
+			return;
+		const int MoveDir = LateralFightDir != 0 ? LateralFightDir : (HookPos.x > DummyPos.x ? 1 : (HookPos.x < DummyPos.x ? -1 : 0));
+		PushCandidate(BuildInput(MoveDir, PreferJump, true, false, HookPos - DummyPos), Bias, false);
+		PushCandidate(BuildInput(0, PreferJump, true, false, HookPos - DummyPos), Bias + 18.0f, false);
+	};
+
+	PushCandidate(BuildInput(LateralFightDir, false, false, false, AimToTarget), 0.0f, false);
+	PushCandidate(BuildInput(0, false, false, false, AimToTarget), 14.0f, false);
+	if(DummyAboveTarget)
+	{
+		int OffsetDir = LateralFightDir != 0 ? LateralFightDir : (TargetPos.x >= DummyPos.x ? -1 : 1);
+		PushCandidate(BuildInput(OffsetDir, false, false, false, AimToTarget), -18.0f, false);
+		if(VerticallyStacked)
+			PushCandidate(BuildInput(OffsetDir, true, false, false, AimToTarget), -4.0f, false);
+	}
+	if(WantJump)
+	{
+		PushCandidate(BuildInput(LateralFightDir, true, false, false, AimToTarget), 8.0f, false);
+		PushCandidate(BuildInput(0, true, false, false, AimToTarget), 22.0f, false);
+	}
+	if(ForceStandJumpForHeight)
+	{
+		int HeightJumpDir = LateralFightDir;
+		if(HeightJumpDir == 0)
+			HeightJumpDir = CompanionChooseLateralDir(pCollision, DummyPos, TargetPos, TargetPos.x >= DummyPos.x ? -1 : 1, true);
+		if(HeightJumpDir == 0)
+			HeightJumpDir = TargetPos.x >= DummyPos.x ? -1 : 1;
+		PushCandidate(BuildInput(HeightJumpDir, true, false, false, AimToTarget), -56.0f, false);
+		if(CanHookTarget && DummySafeNow && !OwnerWouldBeHit(TargetPos, CCharacterCore::PhysicalSize() * 1.15f))
+			PushCandidate(BuildInput(HeightJumpDir, true, true, false, HookAimDir), -72.0f, false);
+	}
+
+	if(HammerHeightAllowed && !OwnerWouldBeHit(TargetPos, CCharacterCore::PhysicalSize() * 1.05f))
+	{
+		int HammerDir = LateralFightDir;
+		if(TargetAboveDummy && DummyGrounded && VerticallyStacked)
+			HammerDir = CompanionChooseLateralDir(pCollision, DummyPos, TargetPos, HammerDir, true);
+		PushCandidate(BuildInput(HammerDir, false, false, true, HammerAimDir), TargetAboveDummy ? -320.0f : -275.0f, true);
+		PushCandidate(BuildInput(0, false, false, true, HammerAimDir), TargetAboveDummy ? -255.0f : -210.0f, true);
+		if(TargetAboveDummy)
+			PushCandidate(BuildInput(HammerDir, true, false, true, HammerAimDir), -250.0f, true);
+		if(XGapNow < Prox * 1.55f)
+			PushCandidate(BuildInput(FightDir, false, false, true, HammerAimDir), -292.0f, true);
+	}
+
+	if(CanHookTarget && DummySafeNow && !OwnerWouldBeHit(TargetPos, CCharacterCore::PhysicalSize() * 1.15f))
+	{
+		int HookDir = LateralFightDir;
+		if(DummyAboveTarget)
+		{
+			HookDir = CompanionChooseLateralDir(pCollision, DummyPos, TargetPos, HookDir, true);
+			if(HookDir == 0)
+				HookDir = TargetPos.x >= DummyPos.x ? -1 : 1;
+			PushCandidate(BuildInput(HookDir, false, true, false, HookAimDir), -220.0f, false);
+			PushCandidate(BuildInput(HookDir, true, true, false, HookAimDir), -186.0f, false);
+			if(VerticallyStacked)
+				PushCandidate(BuildInput(HookDir, false, true, false, normalize(vec2((float)HookDir * 0.24f, -1.0f))), -168.0f, false);
+		}
+		else
+		{
+			PushCandidate(BuildInput(HookDir, false, true, false, HookAimDir), -120.0f, false);
+			PushCandidate(BuildInput(0, false, true, false, HookAimDir), -78.0f, false);
+		}
+	}
+
+	if(DummyGrounded && TargetAboveDummy && VerticallyStacked)
+	{
+		int PushOffDir = CompanionChooseLateralDir(pCollision, DummyPos, TargetPos, LateralFightDir, true);
+		if(PushOffDir == 0)
+			PushOffDir = TargetPos.x >= DummyPos.x ? -1 : 1;
+		PushCandidate(BuildInput(PushOffDir, false, false, false, AimToTarget), -132.0f, false);
+		PushCandidate(BuildInput(PushOffDir, true, false, false, AimToTarget), -118.0f, false);
+		if(CanHookTarget)
+			PushCandidate(BuildInput(PushOffDir, false, true, false, HookAimDir), -150.0f, false);
+	}
+
+	AddBlockHookCandidate(vec2(0.0f, -1.0f), -34.0f, false);
+	AddBlockHookCandidate(normalize(vec2((float)LateralFightDir * 0.35f, -1.0f)), -44.0f, false);
+	AddBlockHookCandidate(normalize(vec2((float)LateralFightDir * 0.18f, -1.0f)), -28.0f, true);
+	AddBlockHookCandidate(AimToTarget, -18.0f, WantJump);
+
+	const float StartTargetDist = distance(DummyPos, TargetPos);
+	const float StartOwnerDist = distance(DummyPos, OwnerPos);
+	float BestScore = 1e18f;
+	bool Found = false;
+	CNetObj_PlayerInput BestInput = pGameClient->m_DummyInput;
+
+	for(const SFightCandidate &Candidate : vCandidates)
+	{
+		SCompanionFightEval Eval;
+		if(!CompanionSimulateFightInput(pGameClient, DummyCid, TargetCid, Candidate.m_Input, 8, HookLen, &Eval))
+			continue;
+
+		const float EndTargetDist = distance(Eval.m_DummyFinalPos, Eval.m_TargetFinalPos);
+		const float TargetProgress = StartTargetDist - EndTargetDist;
+		const float OwnerDistEnd = distance(Eval.m_DummyFinalPos, OwnerPos);
+
+		float Score = EndTargetDist * 1.45f;
+		Score -= TargetProgress * 3.2f;
+		Score += Candidate.m_Bias;
+		Score += OwnerDistEnd * 0.18f;
+
+		if(Eval.m_DummyDangerEnd)
+			Score += 3400.0f;
+		if(!Eval.m_DummySafeEnd)
+			Score += 260.0f;
+		if(OwnerDistEnd > StartOwnerDist + 110.0f)
+			Score += 180.0f;
+		if(Candidate.m_Input.m_Jump != 0)
+			Score += 18.0f;
+		if(Candidate.m_Input.m_Hook != 0)
+			Score += 14.0f;
+		if(Candidate.m_Input.m_Hook != 0 && !Eval.m_HookedTarget && !Eval.m_HookedGround && !Eval.m_CanHammerTargetEnd && !Eval.m_CanHookTargetEnd)
+			Score += 135.0f;
+		if(Eval.m_HookedTarget)
+			Score -= 165.0f;
+		if(Eval.m_HookedTarget && Eval.m_HookedGround)
+			Score -= 80.0f;
+		if(Eval.m_CanHammerTargetEnd)
+			Score -= 210.0f;
+		else if(Eval.m_CanHookTargetEnd)
+			Score -= 95.0f;
+		if(Candidate.m_UsesHammer)
+			Score -= 95.0f;
+		if(DummySafeNow && Candidate.m_Input.m_Jump != 0 && !Eval.m_CanHammerTargetEnd && !Eval.m_HookedTarget)
+			Score += 44.0f;
+		if(Candidate.m_Input.m_Hook != 0 && !Eval.m_HookedGround && !Eval.m_HookedTarget && Candidate.m_Input.m_TargetY > -350)
+			Score += 46.0f;
+		if(Candidate.m_Input.m_Hook != 0 && Eval.m_HookedGround && !Eval.m_HookedTarget && Candidate.m_Input.m_TargetY < -820)
+			Score += 210.0f;
+		if(TargetStillOnGround && Candidate.m_Input.m_Hook != 0 && Eval.m_HookedGround && !Eval.m_HookedTarget)
+			Score += 380.0f;
+		const float HeightAdvantage = Eval.m_TargetFinalPos.y - Eval.m_DummyFinalPos.y;
+		const float XGap = fabsf(Eval.m_TargetFinalPos.x - Eval.m_DummyFinalPos.x);
+		if(ForceStandJumpForHeight)
+		{
+			if(Candidate.m_Input.m_Jump != 0)
+				Score -= 86.0f;
+			else
+				Score += 132.0f;
+			if(Candidate.m_Input.m_Jump != 0 && Candidate.m_Input.m_Direction == 0 && XGap < CCharacterCore::PhysicalSize() * 0.80f)
+				Score += 62.0f;
+			if(HeightAdvantage < 10.0f)
+				Score += (10.0f - HeightAdvantage) * 4.5f;
+			if(HeightAdvantage > 18.0f)
+				Score -= 48.0f;
+		}
+		if(HeightAdvantage > 12.0f)
+			Score -= minimum(HeightAdvantage, 90.0f) * 1.15f;
+		else if(HeightAdvantage < -8.0f)
+			Score += minimum(-HeightAdvantage, 90.0f) * 0.75f;
+		if(Eval.m_HookedTarget && HeightAdvantage > 10.0f)
+		{
+			if(XGap < 12.0f)
+				Score += 85.0f;
+			else if(XGap > 20.0f)
+				Score -= 42.0f;
+		}
+		if(DummyGrounded && TargetAboveDummy && XGap < CCharacterCore::PhysicalSize() * 0.70f)
+			Score += 58.0f;
+		if(TargetNotBelowDummy && Candidate.m_UsesHammer && Eval.m_CanHammerTargetEnd)
+			Score -= 160.0f;
+		if(DummyAboveTarget && Candidate.m_Input.m_Hook != 0 && Eval.m_HookedTarget)
+			Score -= 70.0f;
+		if(DummyAboveTarget && Candidate.m_Input.m_Hook != 0 && Candidate.m_Input.m_Direction == 0 && Eval.m_HookedTarget)
+			Score += 48.0f;
+
+		if(!Found || Score < BestScore)
+		{
+			Found = true;
+			BestScore = Score;
+			BestInput = Candidate.m_Input;
+		}
+	}
+
+	if(!Found)
+		return false;
+
+	Out = BestInput;
+	return true;
+}
+
+bool CompanionSimulateAction(CGameClient *pGameClient, int DummyCid, int OwnerCid, const CNetObj_PlayerInput &BaseInput, const SCompanionLocalAction &Action, int Ticks, float HookLen, bool DummyDangerStart, bool OwnerDangerStart, bool RejectNewDummyDanger, bool RejectNewOwnerDanger, SCompanionLocalEval *pEval)
+{
+	if(!pGameClient || !pEval)
+		return false;
+
+	CGameWorld SimWorld;
+	SimWorld.CopyWorld(&pGameClient->m_RegularPredictedWorld);
+	const CCollision *pCollision = SimWorld.Collision();
+	int ConsecutiveDummyFrozen = 0;
+	int ConsecutiveOwnerFrozen = 0;
+
+	for(int Tick = 0; Tick < Ticks; Tick++)
+	{
+		CCharacter *pDummy = SimWorld.GetCharacterById(DummyCid);
+		CCharacter *pOwner = SimWorld.GetCharacterById(OwnerCid);
+		if(!pDummy || !pOwner)
+			return false;
+
+		const vec2 PrevDummyPos = pDummy->GetPos();
+		const vec2 PrevOwnerPos = pOwner->GetPos();
+
+		CNetObj_PlayerInput Input = BaseInput;
+		Input.m_Direction = Action.m_Direction;
+		Input.m_Jump = Action.m_Jump ? 1 : 0;
+		Input.m_Hook = Action.m_Hook ? 1 : 0;
+
+		vec2 Aim = Action.m_AimDir;
+		if(Action.m_Hook)
+		{
+			if(Action.m_HookOwner)
+				Aim = pOwner->GetPos() - pDummy->GetPos();
+			else
+				Aim = Action.m_HookPos - pDummy->GetPos();
+		}
+		if(length(Aim) < 0.001f)
+			Aim = vec2(0.0f, -1.0f);
+		Input.m_TargetX = round_to_int(Aim.x);
+		Input.m_TargetY = round_to_int(Aim.y);
+		if(Input.m_TargetX == 0 && Input.m_TargetY == 0)
+			Input.m_TargetY = -1;
+
+		pDummy->OnDirectInput(&Input);
+		SimWorld.m_GameTick++;
+		pDummy->OnPredictedInput(&Input);
+		SimWorld.Tick();
+
+		pDummy = SimWorld.GetCharacterById(DummyCid);
+		pOwner = SimWorld.GetCharacterById(OwnerCid);
+		if(!pDummy || !pOwner)
+			return false;
+
+		if(pDummy->Core()->HookedPlayer() == OwnerCid)
+			pEval->m_HookedOwner = true;
+		if(pDummy->Core()->m_HookState == HOOK_GRABBED && pDummy->Core()->HookedPlayer() == -1)
+			pEval->m_HookedGround = true;
+
+		const bool DummyDangerNow = CompanionCharacterDanger(pCollision, pDummy) || CompanionDangerPath(pCollision, PrevDummyPos, pDummy->GetPos());
+		const bool OwnerDangerNow = CompanionCharacterDanger(pCollision, pOwner) || CompanionDangerPath(pCollision, PrevOwnerPos, pOwner->GetPos());
+		if(CompanionCharacterFrozen(pDummy))
+			ConsecutiveDummyFrozen++;
+		else
+			ConsecutiveDummyFrozen = 0;
+		if(CompanionCharacterFrozen(pOwner))
+			ConsecutiveOwnerFrozen++;
+		else
+			ConsecutiveOwnerFrozen = 0;
+		pEval->m_MaxDummyFrozenTicks = maximum(pEval->m_MaxDummyFrozenTicks, ConsecutiveDummyFrozen);
+		pEval->m_MaxOwnerFrozenTicks = maximum(pEval->m_MaxOwnerFrozenTicks, ConsecutiveOwnerFrozen);
+		if(DummyDangerNow && pEval->m_FirstDummyDangerTick > Tick)
+			pEval->m_FirstDummyDangerTick = Tick;
+		if(OwnerDangerNow && pEval->m_FirstOwnerDangerTick > Tick)
+			pEval->m_FirstOwnerDangerTick = Tick;
+
+		if(DummyDangerNow && !DummyDangerStart && RejectNewDummyDanger)
+			return false;
+		if(OwnerDangerNow && !OwnerDangerStart && RejectNewOwnerDanger)
+			return false;
+
+		pEval->m_DummyDangerEnd = DummyDangerNow;
+		pEval->m_OwnerDangerEnd = OwnerDangerNow;
+		pEval->m_DummyFinalPos = pDummy->GetPos();
+		pEval->m_OwnerFinalPos = pOwner->GetPos();
+	}
+
+	pEval->m_DummySafeEnd = CompanionSafeStandPos(pCollision, pEval->m_DummyFinalPos);
+	CCharacter *pOwnerEnd = SimWorld.GetCharacterById(OwnerCid);
+	pEval->m_OwnerFrozenEnd = pOwnerEnd && CompanionCharacterFrozen(pOwnerEnd);
+	vec2 RescueAim;
+	pEval->m_CanHammerOwnerEnd = CompanionCanHammerOwnerNow(pGameClient, DummyCid, OwnerCid, pEval->m_DummyFinalPos, pEval->m_OwnerFinalPos, &RescueAim);
+	pEval->m_CanHookOwnerEnd = CompanionCanHookOwnerFrom(pGameClient, pEval->m_DummyFinalPos, OwnerCid, pEval->m_OwnerFinalPos, HookLen, &RescueAim);
+
+	return true;
+}
+
+bool CompanionSimulateConstantInput(CGameClient *pGameClient, int DummyCid, int OwnerCid, const CNetObj_PlayerInput &BaseInput, int Ticks, float HookLen, SCompanionAvoidEval *pEval)
+{
+	if(!pGameClient || !pEval)
+		return false;
+
+	CGameWorld SimWorld;
+	SimWorld.CopyWorld(&pGameClient->m_RegularPredictedWorld);
+	const CCollision *pCollision = SimWorld.Collision();
+	if(!pCollision)
+		return false;
+
+	CNetObj_PlayerInput Input = BaseInput;
+	if(Input.m_TargetX == 0 && Input.m_TargetY == 0)
+		Input.m_TargetY = -1;
+	int ConsecutiveDummyFrozen = 0;
+	int ConsecutiveOwnerFrozen = 0;
+
+	for(int Tick = 0; Tick < Ticks; Tick++)
+	{
+		CCharacter *pDummy = SimWorld.GetCharacterById(DummyCid);
+		CCharacter *pOwner = SimWorld.GetCharacterById(OwnerCid);
+		if(!pDummy || !pOwner)
+			return false;
+
+		const vec2 PrevDummyPos = pDummy->GetPos();
+		const vec2 PrevOwnerPos = pOwner->GetPos();
+
+		pDummy->OnDirectInput(&Input);
+		SimWorld.m_GameTick++;
+		pDummy->OnPredictedInput(&Input);
+		SimWorld.Tick();
+
+		pDummy = SimWorld.GetCharacterById(DummyCid);
+		pOwner = SimWorld.GetCharacterById(OwnerCid);
+		if(!pDummy || !pOwner)
+			return false;
+
+		if(pDummy->Core()->HookedPlayer() == OwnerCid)
+			pEval->m_HookedOwner = true;
+		if(pDummy->Core()->m_HookState == HOOK_GRABBED && pDummy->Core()->HookedPlayer() == -1)
+			pEval->m_HookedGround = true;
+
+		const bool DummyDangerNow = CompanionCharacterDanger(pCollision, pDummy) || CompanionDangerPath(pCollision, PrevDummyPos, pDummy->GetPos());
+		const bool OwnerDangerNow = CompanionCharacterDanger(pCollision, pOwner) || CompanionDangerPath(pCollision, PrevOwnerPos, pOwner->GetPos());
+		if(CompanionCharacterFrozen(pDummy))
+			ConsecutiveDummyFrozen++;
+		else
+			ConsecutiveDummyFrozen = 0;
+		if(CompanionCharacterFrozen(pOwner))
+			ConsecutiveOwnerFrozen++;
+		else
+			ConsecutiveOwnerFrozen = 0;
+		pEval->m_MaxDummyFrozenTicks = maximum(pEval->m_MaxDummyFrozenTicks, ConsecutiveDummyFrozen);
+		pEval->m_MaxOwnerFrozenTicks = maximum(pEval->m_MaxOwnerFrozenTicks, ConsecutiveOwnerFrozen);
+		if(DummyDangerNow && !pEval->m_HasDummyDanger)
+		{
+			pEval->m_HasDummyDanger = true;
+			pEval->m_FirstDummyDangerTick = Tick + 1;
+		}
+		pEval->m_OwnerDangerEnd = OwnerDangerNow;
+		pEval->m_DummyFinalPos = pDummy->GetPos();
+		pEval->m_OwnerFinalPos = pOwner->GetPos();
+	}
+
+	pEval->m_DummySafeEnd = CompanionSafeStandPos(pCollision, pEval->m_DummyFinalPos);
+	CCharacter *pOwnerEnd = SimWorld.GetCharacterById(OwnerCid);
+	pEval->m_OwnerFrozenEnd = pOwnerEnd && CompanionCharacterFrozen(pOwnerEnd);
+	vec2 RescueAim;
+	pEval->m_CanHammerOwnerEnd = CompanionCanHammerOwnerNow(pGameClient, DummyCid, OwnerCid, pEval->m_DummyFinalPos, pEval->m_OwnerFinalPos, &RescueAim);
+	pEval->m_CanHookOwnerEnd = CompanionCanHookOwnerFrom(pGameClient, pEval->m_DummyFinalPos, OwnerCid, pEval->m_OwnerFinalPos, HookLen, &RescueAim);
+	return true;
+}
+
+bool CompanionApplyAvoidRefine(CGameClient *pGameClient, int DummyCid, int OwnerCid, vec2 GoalPos, bool OwnerDangerMode, CNetObj_PlayerInput &InOut)
+{
+	if(!pGameClient)
+		return false;
+
+	const CCollision *pCollision = pGameClient->Collision();
+	CCharacter *pDummyChar = pGameClient->m_RegularPredictedWorld.GetCharacterById(DummyCid);
+	CCharacter *pOwnerChar = pGameClient->m_RegularPredictedWorld.GetCharacterById(OwnerCid);
+	if(!pCollision || !pDummyChar || !pOwnerChar)
+		return false;
+
+	const vec2 DummyPos = pDummyChar->GetPos();
+	const vec2 OwnerPos = pOwnerChar->GetPos();
+	const vec2 GoalDir = length(GoalPos - DummyPos) > 0.001f ? normalize(GoalPos - DummyPos) : vec2(0.0f, -1.0f);
+	const float HookLen = CompanionHookLengthForCid(pGameClient, DummyCid);
+	const int SimTicks = OwnerDangerMode ? 12 : 10;
+
+	SCompanionAvoidEval BaseEval;
+	if(!CompanionSimulateConstantInput(pGameClient, DummyCid, OwnerCid, InOut, SimTicks, HookLen, &BaseEval))
+		return false;
+
+	if(OwnerDangerMode && (BaseEval.m_HookedOwner || BaseEval.m_CanHammerOwnerEnd || BaseEval.m_CanHookOwnerEnd))
+		return false;
+
+	const bool NeedRefine = BaseEval.m_HasDummyDanger || (!BaseEval.m_DummySafeEnd && OwnerDangerMode);
+	if(!NeedRefine)
+		return false;
+
+	struct SCandidate
+	{
+		CNetObj_PlayerInput m_Input;
+		float m_Bias = 0.0f;
+	};
+	std::vector<SCandidate> vCandidates;
+	vCandidates.reserve(24);
+
+	auto PushCandidate = [&](const CNetObj_PlayerInput &Input, float Bias) {
+		for(const SCandidate &Existing : vCandidates)
+		{
+			if(Existing.m_Input.m_Direction != Input.m_Direction || Existing.m_Input.m_Jump != Input.m_Jump || Existing.m_Input.m_Hook != Input.m_Hook)
+				continue;
+			const vec2 ExistingAim((float)Existing.m_Input.m_TargetX, (float)Existing.m_Input.m_TargetY);
+			const vec2 NewAim((float)Input.m_TargetX, (float)Input.m_TargetY);
+			if(distance(ExistingAim, NewAim) < 18.0f)
+				return;
+		}
+		vCandidates.push_back({Input, Bias});
+	};
+
+	auto BuildInput = [&](int Direction, int Jump, int Hook, const vec2 *pAimDir) {
+		CNetObj_PlayerInput Candidate = InOut;
+		Candidate.m_Direction = std::clamp(Direction, -1, 1);
+		Candidate.m_Jump = Jump ? 1 : 0;
+		Candidate.m_Hook = Hook ? 1 : 0;
+		if(pAimDir)
+		{
+			vec2 Aim = length(*pAimDir) > 0.001f ? normalize(*pAimDir) : vec2(0.0f, -1.0f);
+			Candidate.m_TargetX = round_to_int(Aim.x * 1000.0f);
+			Candidate.m_TargetY = round_to_int(Aim.y * 1000.0f);
+		}
+		if(Candidate.m_TargetX == 0 && Candidate.m_TargetY == 0)
+			Candidate.m_TargetY = -1;
+		return Candidate;
+	};
+
+	PushCandidate(InOut, 0.0f);
+	PushCandidate(BuildInput(InOut.m_Direction, 0, 0, nullptr), 12.0f);
+	PushCandidate(BuildInput(0, 0, 0, nullptr), 18.0f);
+	PushCandidate(BuildInput(fabsf(GoalPos.x - DummyPos.x) > 8.0f ? (GoalPos.x > DummyPos.x ? 1 : -1) : 0, 0, 0, &GoalDir), 10.0f);
+	PushCandidate(BuildInput(0, 0, InOut.m_Hook != 0 ? 0 : 1, &GoalDir), 20.0f);
+
+	const bool HasAirJump = (pDummyChar->Core()->m_Jumped & 2) == 0;
+	if(InOut.m_Jump != 0 || HasAirJump)
+		PushCandidate(BuildInput(InOut.m_Direction, 1, 0, &GoalDir), 26.0f);
+
+	auto AddHookAim = [&](vec2 AimDir, bool AllowOwner, float Bias) {
+		vec2 HookPos;
+		bool HooksOwner = false;
+		if(!CompanionResolveHookTarget(pGameClient, DummyPos, AimDir, HookLen, OwnerCid, OwnerPos, AllowOwner, &HookPos, &HooksOwner))
+			return;
+		if(!HooksOwner && distance(DummyPos, HookPos) > HookLen + 4.0f)
+			return;
+		const vec2 HookAim = HooksOwner ? (OwnerPos - DummyPos) : (HookPos - DummyPos);
+		PushCandidate(BuildInput(InOut.m_Direction, 0, 1, &HookAim), Bias);
+		PushCandidate(BuildInput(0, 0, 1, &HookAim), Bias + 4.0f);
+	};
+
+	AddHookAim(vec2(0.0f, -1.0f), false, 8.0f);
+	AddHookAim(normalize(vec2((GoalDir.x >= 0.0f ? 0.28f : -0.28f), -1.0f)), false, 10.0f);
+	AddHookAim(normalize(vec2((GoalDir.x >= 0.0f ? -0.28f : 0.28f), -1.0f)), false, 14.0f);
+	AddHookAim(GoalDir, false, 16.0f);
+	if(OwnerDangerMode)
+		AddHookAim(OwnerPos - DummyPos, true, 6.0f);
+
+	float BestScore = 1e18f;
+	bool FoundBetter = false;
+	CNetObj_PlayerInput BestInput = InOut;
+
+	for(const SCandidate &Candidate : vCandidates)
+	{
+		SCompanionAvoidEval Eval;
+		if(!CompanionSimulateConstantInput(pGameClient, DummyCid, OwnerCid, Candidate.m_Input, SimTicks, HookLen, &Eval))
+			continue;
+
+		float Score = distance(Eval.m_DummyFinalPos, GoalPos);
+		if(Eval.m_HasDummyDanger)
+			Score += 3200.0f + (float)(SimTicks - Eval.m_FirstDummyDangerTick) * 160.0f;
+		if(!Eval.m_DummySafeEnd)
+			Score += 200.0f;
+		if(Candidate.m_Input.m_Hook != 0)
+			Score += 18.0f;
+		if(Candidate.m_Input.m_Jump != 0)
+			Score += 26.0f;
+		if(Candidate.m_Input.m_Hook != 0 && !Eval.m_HookedGround && !Eval.m_HookedOwner)
+			Score += 90.0f;
+		Score += Candidate.m_Bias;
+
+		if(OwnerDangerMode)
+		{
+			Score += distance(Eval.m_OwnerFinalPos, GoalPos) * 0.35f;
+			if(Eval.m_OwnerDangerEnd)
+				Score += 180.0f;
+			if(Eval.m_HookedOwner)
+				Score -= 85.0f;
+			if(Eval.m_CanHammerOwnerEnd)
+				Score -= 180.0f;
+			else if(Eval.m_CanHookOwnerEnd)
+				Score -= 120.0f;
+			else
+				Score += 120.0f;
+			if(BaseEval.m_HookedOwner && !Eval.m_HookedOwner)
+				Score += 260.0f;
+		}
+
+		if(Eval.m_HasDummyDanger != BaseEval.m_HasDummyDanger)
+			Score += Eval.m_HasDummyDanger ? 900.0f : -900.0f;
+		else if(Eval.m_HasDummyDanger && BaseEval.m_HasDummyDanger)
+			Score += (float)(BaseEval.m_FirstDummyDangerTick - Eval.m_FirstDummyDangerTick) * 140.0f;
+
+		if(Score + 0.001f < BestScore)
+		{
+			BestScore = Score;
+			BestInput = Candidate.m_Input;
+			FoundBetter = true;
+		}
+	}
+
+	if(!FoundBetter)
+		return false;
+
+	InOut = BestInput;
+	return true;
+}
+
+bool CompanionBuildDirectRescueInput(CGameClient *pGameClient, int DummyCid, int OwnerCid, vec2 RescueTargetPos, bool GoresMode, CNetObj_PlayerInput &Out)
+{
+	if(!pGameClient)
+		return false;
+
+	const CCollision *pCollision = pGameClient->Collision();
+	CCharacter *pDummyChar = pGameClient->m_RegularPredictedWorld.GetCharacterById(DummyCid);
+	CCharacter *pOwnerChar = pGameClient->m_RegularPredictedWorld.GetCharacterById(OwnerCid);
+	if(!pCollision || !pDummyChar || !pOwnerChar)
+		return false;
+
+	const vec2 DummyPos = pDummyChar->GetPos();
+	const vec2 OwnerPos = pOwnerChar->GetPos();
+	const float HookLen = CompanionHookLengthForCid(pGameClient, DummyCid);
+	const bool DummySafeNow = CompanionSafeStandPos(pCollision, DummyPos);
+	const bool HammerReady = pDummyChar->GetReloadTimer() <= 0 && !pDummyChar->HammerHitDisabled();
+	const bool OwnerFrozenStart = CompanionCharacterFrozen(pOwnerChar);
+	const bool HookOwnerAllowed = !GoresMode || OwnerFrozenStart;
+	const bool HookingOwnerNow = HookOwnerAllowed && pDummyChar->Core()->HookedPlayer() == OwnerCid;
+	const bool OwnerBelowDummy = OwnerPos.y > DummyPos.y + 14.0f;
+	const bool OwnerCloseNow = distance(DummyPos, OwnerPos) < HookLen * 0.72f;
+	const int DirToOwner = fabsf(OwnerPos.x - DummyPos.x) > 10.0f ? (OwnerPos.x > DummyPos.x ? 1 : -1) : 0;
+
+	vec2 HammerAimDir(0.0f, -1.0f);
+	const bool CanHammerOwnerNow = HammerReady && CompanionCanHammerOwnerNow(pGameClient, DummyCid, OwnerCid, DummyPos, OwnerPos, &HammerAimDir);
+	vec2 HookOwnerAimDir(0.0f, -1.0f);
+	const bool CanHookOwnerNow = HookOwnerAllowed && CompanionCanHookOwnerFrom(pGameClient, DummyPos, OwnerCid, OwnerPos, HookLen, &HookOwnerAimDir);
+	const bool PreferHammerRescue = DummySafeNow && CanHammerOwnerNow;
+	const float RescueDistStart = distance(OwnerPos, RescueTargetPos);
+
+	const int DirToTarget = fabsf(RescueTargetPos.x - DummyPos.x) > 10.0f ? (RescueTargetPos.x > DummyPos.x ? 1 : -1) : 0;
+	const int AwayFromOwner = fabsf(DummyPos.x - OwnerPos.x) > 10.0f ? (DummyPos.x > OwnerPos.x ? 1 : -1) : 0;
+	const int RescueDir = AwayFromOwner != 0 ? AwayFromOwner : DirToTarget;
+
+	auto BuildInput = [&](int Direction, bool Jump, bool Hook, bool FireHammer, vec2 AimDir) {
+		CNetObj_PlayerInput Input = pGameClient->m_DummyInput;
+		Input.m_PlayerFlags = pGameClient->m_DummyInput.m_PlayerFlags;
+		Input.m_Direction = std::clamp(Direction, -1, 1);
+		Input.m_Jump = Jump ? 1 : 0;
+		Input.m_Hook = Hook ? 1 : 0;
+		Input.m_WantedWeapon = WEAPON_HAMMER + 1;
+		Input.m_NextWeapon = 0;
+		Input.m_PrevWeapon = 0;
+		AimDir = length(AimDir) > 0.001f ? normalize(AimDir) : vec2(0.0f, -1.0f);
+		Input.m_TargetX = round_to_int(AimDir.x * 1000.0f);
+		Input.m_TargetY = round_to_int(AimDir.y * 1000.0f);
+		if(Input.m_TargetX == 0 && Input.m_TargetY == 0)
+			Input.m_TargetY = -1;
+		if(FireHammer)
+		{
+			int Fire = pGameClient->m_DummyInput.m_Fire;
+			Fire = (Fire + 2) | 1;
+			Fire &= INPUT_STATE_MASK;
+			Input.m_Fire = Fire;
+		}
+		else
+		{
+			Input.m_Fire = 0;
+		}
+		return Input;
+	};
+
+	if(DummyCid >= 0 && DummyCid < MAX_CLIENTS)
+	{
+		static SCompanionGoresDoubleHammerState s_aGoresDoubleHammer[MAX_CLIENTS];
+		SCompanionGoresDoubleHammerState &DoubleHammer = s_aGoresDoubleHammer[DummyCid];
+		const int RescueTick = pGameClient->Client()->GameTick(!g_Config.m_ClDummy);
+		auto ResetDoubleHammer = [&]() {
+			DoubleHammer.m_TargetCid = -1;
+			DoubleHammer.m_Phase = 0;
+			DoubleHammer.m_Ticks = 0;
+			DoubleHammer.m_LastGameTick = RescueTick;
+		};
+
+		if(DoubleHammer.m_LastGameTick >= 0 && RescueTick - DoubleHammer.m_LastGameTick > 2)
+			ResetDoubleHammer();
+		DoubleHammer.m_LastGameTick = RescueTick;
+
+		const bool NarrowPassage = CompanionIsNarrowPassageAt(pCollision, OwnerPos) || CompanionIsNarrowPassageAt(pCollision, DummyPos);
+		const bool UseDoubleHammer = GoresMode && OwnerFrozenStart && NarrowPassage && distance(DummyPos, OwnerPos) < CCharacterCore::PhysicalSize() * 2.5f;
+		if(!UseDoubleHammer)
+		{
+			if(DoubleHammer.m_TargetCid == OwnerCid)
+				ResetDoubleHammer();
+		}
+		else
+		{
+			const int HoldDir = DirToOwner != 0 ? DirToOwner : (OwnerPos.x >= DummyPos.x ? 1 : -1);
+			const bool OwnerNotBelow = OwnerPos.y <= DummyPos.y + 20.0f;
+			if(DoubleHammer.m_Phase == 0 && CanHammerOwnerNow && OwnerNotBelow)
+			{
+				DoubleHammer.m_TargetCid = OwnerCid;
+				DoubleHammer.m_Phase = 1;
+				DoubleHammer.m_Ticks = 0;
+				Out = BuildInput(HoldDir, true, false, true, HammerAimDir);
+				return true;
+			}
+			if(DoubleHammer.m_Phase == 1 && DoubleHammer.m_TargetCid == OwnerCid)
+			{
+				DoubleHammer.m_Ticks++;
+				if(CanHammerOwnerNow && OwnerPos.y <= DummyPos.y + 12.0f)
+				{
+					Out = BuildInput(0, false, false, true, HammerAimDir);
+					ResetDoubleHammer();
+					return true;
+				}
+				if(DoubleHammer.m_Ticks <= 14)
+				{
+					const bool NeedLift = OwnerPos.y > DummyPos.y - 6.0f;
+					Out = BuildInput(HoldDir, NeedLift, false, false, OwnerPos - DummyPos);
+					return true;
+				}
+				ResetDoubleHammer();
+			}
+		}
+	}
+
+	struct SRescueCandidate
+	{
+		CNetObj_PlayerInput m_Input;
+		float m_Bias = 0.0f;
+		bool m_UsesHammer = false;
+	};
+	std::vector<SRescueCandidate> vCandidates;
+	vCandidates.reserve(24);
+	auto PushCandidate = [&](const CNetObj_PlayerInput &Input, float Bias, bool UsesHammer) {
+		for(const SRescueCandidate &Existing : vCandidates)
+		{
+			if(Existing.m_Input.m_Direction != Input.m_Direction || Existing.m_Input.m_Jump != Input.m_Jump || Existing.m_Input.m_Hook != Input.m_Hook)
+				continue;
+			if(((Existing.m_Input.m_Fire & 1) != 0) != ((Input.m_Fire & 1) != 0))
+				continue;
+			const vec2 ExistingAim((float)Existing.m_Input.m_TargetX, (float)Existing.m_Input.m_TargetY);
+			const vec2 NewAim((float)Input.m_TargetX, (float)Input.m_TargetY);
+			if(distance(ExistingAim, NewAim) < 18.0f)
+				return;
+		}
+		vCandidates.push_back({Input, Bias, UsesHammer});
+	};
+
+	auto AddBlockHookCandidate = [&](vec2 AimDir, float Bias, bool PreferJump) {
+		vec2 HookPos;
+		bool HooksOwner = false;
+		if(!CompanionResolveHookTarget(pGameClient, DummyPos, AimDir, HookLen, OwnerCid, OwnerPos, false, &HookPos, &HooksOwner) || HooksOwner)
+			return;
+
+		const float HookDist = distance(DummyPos, HookPos);
+		if(HookDist < 20.0f || HookDist > HookLen + 4.0f)
+			return;
+		if(DummySafeNow && HookPos.y > DummyPos.y + 18.0f)
+			return;
+		if(HookPos.y > DummyPos.y + 56.0f)
+			return;
+		if(GoresMode)
+		{
+			if(CompanionDangerPos(pCollision, HookPos) || CompanionDangerPos(pCollision, HookPos + vec2(0.0f, 14.0f)) || CompanionDangerPos(pCollision, HookPos - vec2(0.0f, 14.0f)))
+				return;
+			if(HookPos.y < DummyPos.y - 18.0f && CompanionDangerPath(pCollision, DummyPos, HookPos))
+				return;
+		}
+
+		const vec2 HookAim = HookPos - DummyPos;
+		const int MoveDir = RescueDir != 0 ? RescueDir : (HookPos.x > DummyPos.x ? 1 : (HookPos.x < DummyPos.x ? -1 : 0));
+		PushCandidate(BuildInput(MoveDir, PreferJump, true, false, HookAim), Bias, false);
+		PushCandidate(BuildInput(0, PreferJump, true, false, HookAim), Bias + 18.0f, false);
+	};
+
+	if(CanHammerOwnerNow)
+	{
+		PushCandidate(BuildInput(0, false, false, true, HammerAimDir), -220.0f, true);
+		PushCandidate(BuildInput(RescueDir, false, false, true, HammerAimDir), -180.0f, true);
+		if(DirToOwner != 0)
+			PushCandidate(BuildInput(DirToOwner, false, false, true, HammerAimDir), -205.0f, true);
+	}
+
+	if((HookingOwnerNow || CanHookOwnerNow) && !PreferHammerRescue)
+	{
+		const vec2 AimDir = OwnerPos - DummyPos;
+		PushCandidate(BuildInput(RescueDir, false, true, false, AimDir), -150.0f, false);
+		if(AwayFromOwner != 0)
+			PushCandidate(BuildInput(AwayFromOwner, false, true, false, AimDir), -190.0f, false);
+		PushCandidate(BuildInput(0, false, true, false, AimDir), -100.0f, false);
+		if(!DummySafeNow)
+			PushCandidate(BuildInput(RescueDir, true, true, false, AimDir), -60.0f, false);
+	}
+
+	if(HookingOwnerNow && !PreferHammerRescue)
+		PushCandidate(BuildInput(RescueDir, false, false, false, OwnerPos - DummyPos), 30.0f, false);
+
+	if(OwnerFrozenStart || OwnerCloseNow || DummySafeNow)
+	{
+		if(DirToOwner != 0)
+			PushCandidate(BuildInput(DirToOwner, false, false, false, OwnerPos - DummyPos), OwnerFrozenStart ? -140.0f : -62.0f, false);
+		PushCandidate(BuildInput(RescueDir, false, false, false, OwnerPos - DummyPos), OwnerFrozenStart ? -110.0f : -48.0f, false);
+		PushCandidate(BuildInput(DirToTarget, false, false, false, RescueTargetPos - DummyPos), OwnerFrozenStart ? -88.0f : -36.0f, false);
+		PushCandidate(BuildInput(0, false, false, false, OwnerPos - DummyPos), OwnerFrozenStart ? -42.0f : -12.0f, false);
+		if(OwnerBelowDummy && !DummySafeNow)
+			PushCandidate(BuildInput(RescueDir, false, false, false, vec2(0.0f, -1.0f)), -18.0f, false);
+	}
+
+	if(!PreferHammerRescue)
+	{
+		AddBlockHookCandidate(vec2(0.0f, -1.0f), -120.0f, false);
+		AddBlockHookCandidate(normalize(vec2(0.35f, -1.0f)), -96.0f, false);
+		AddBlockHookCandidate(normalize(vec2(-0.35f, -1.0f)), -96.0f, false);
+		AddBlockHookCandidate(RescueTargetPos - DummyPos, -82.0f, false);
+		AddBlockHookCandidate(OwnerPos - DummyPos, -70.0f, false);
+		if(!DummySafeNow)
+		{
+			AddBlockHookCandidate(normalize(vec2(0.20f, -1.0f)), -58.0f, true);
+			AddBlockHookCandidate(normalize(vec2(-0.20f, -1.0f)), -58.0f, true);
+		}
+	}
+
+	const int RescueSimTicks = OwnerFrozenStart ? 18 : 14;
+
+	auto EvaluateRescueScore = [&](const CNetObj_PlayerInput &Input, float Bias, bool UsesHammer, float *pOutScore) {
+		SCompanionAvoidEval Eval;
+		if(!CompanionSimulateConstantInput(pGameClient, DummyCid, OwnerCid, Input, RescueSimTicks, HookLen, &Eval))
+			return false;
+
+		const float RescueDistEnd = distance(Eval.m_OwnerFinalPos, RescueTargetPos);
+		const float RescueProgress = RescueDistStart - RescueDistEnd;
+		const float DummyMoveDist = distance(Eval.m_DummyFinalPos, DummyPos);
+		const float DummyDrop = Eval.m_DummyFinalPos.y - DummyPos.y;
+		const float EndOwnerGap = distance(Eval.m_DummyFinalPos, Eval.m_OwnerFinalPos);
+		const bool RescueReadyEnd = Eval.m_CanHammerOwnerEnd || Eval.m_CanHookOwnerEnd;
+		const bool StableDragEnd = Eval.m_HookedOwner && Eval.m_HookedGround && Eval.m_DummySafeEnd;
+
+		float Score = RescueDistEnd * 1.25f;
+		Score += distance(Eval.m_DummyFinalPos, RescueTargetPos) * 0.20f;
+		Score -= RescueProgress * 5.4f;
+		Score += Bias;
+
+		if(Eval.m_HasDummyDanger)
+			Score += 6400.0f + (float)(RescueSimTicks - Eval.m_FirstDummyDangerTick) * 260.0f;
+		if(!Eval.m_DummySafeEnd)
+			Score += 760.0f;
+		if(Eval.m_OwnerDangerEnd)
+		{
+			float CarryPenalty = 520.0f;
+			if(RescueProgress > 18.0f && Eval.m_DummySafeEnd && (StableDragEnd || RescueReadyEnd))
+				CarryPenalty *= 0.18f;
+			else if(RescueProgress > 10.0f && Eval.m_DummySafeEnd && (Eval.m_HookedOwner || RescueReadyEnd))
+				CarryPenalty *= 0.42f;
+			else if(RescueProgress > 5.0f && Eval.m_DummySafeEnd)
+				CarryPenalty *= 0.65f;
+			Score += CarryPenalty;
+		}
+		else
+		{
+			Score -= 260.0f;
+		}
+
+		if(Eval.m_HookedOwner)
+			Score -= 150.0f;
+		if(StableDragEnd)
+			Score -= 240.0f;
+		else if(Eval.m_HookedOwner && Eval.m_DummySafeEnd)
+			Score -= 105.0f;
+		if(Eval.m_CanHammerOwnerEnd)
+			Score -= 260.0f;
+		else if(Eval.m_CanHookOwnerEnd)
+			Score -= 175.0f;
+		if(Eval.m_HookedGround && RescueReadyEnd)
+			Score -= 65.0f;
+		if(UsesHammer)
+			Score -= 130.0f;
+		if(UsesHammer && OwnerFrozenStart && Eval.m_OwnerFrozenEnd && !Eval.m_CanHammerOwnerEnd && !Eval.m_CanHookOwnerEnd)
+			return false;
+		if(UsesHammer && OwnerFrozenStart && Eval.m_OwnerFrozenEnd)
+			Score += 1400.0f + (float)Eval.m_MaxOwnerFrozenTicks * 7.0f;
+		if(UsesHammer && !OwnerFrozenStart && !Eval.m_CanHammerOwnerEnd)
+			Score += 420.0f;
+		if(Eval.m_HookedOwner)
+		{
+			if(EndOwnerGap < CCharacterCore::PhysicalSize() * 1.05f)
+				Score += 540.0f;
+			else if(EndOwnerGap < CCharacterCore::PhysicalSize() * 1.55f)
+				Score += 180.0f;
+			else
+				Score -= 60.0f;
+		}
+
+		if((Input.m_Hook != 0) && !Eval.m_HookedOwner && !Eval.m_HookedGround && !RescueReadyEnd)
+			Score += 260.0f;
+		if(DummySafeNow)
+		{
+			if(Input.m_Jump != 0 && !StableDragEnd && !RescueReadyEnd)
+				Score += 340.0f;
+			if(DummyDrop > 12.0f && !StableDragEnd && !RescueReadyEnd)
+				Score += 280.0f + DummyDrop * 4.0f;
+			if(DummyMoveDist > 34.0f && RescueProgress < 6.0f && !StableDragEnd && !RescueReadyEnd)
+				Score += 260.0f;
+			if((Input.m_Hook != 0) && !Eval.m_HookedGround && !Eval.m_HookedOwner && RescueProgress < 6.0f)
+				Score += 220.0f;
+		}
+		if(HookingOwnerNow && Input.m_Hook == 0 && RescueProgress < 8.0f && !Eval.m_CanHammerOwnerEnd)
+			Score += 180.0f;
+		if(HookingOwnerNow && AwayFromOwner != 0)
+		{
+			if(Input.m_Direction == AwayFromOwner)
+				Score -= 140.0f;
+			else if(Input.m_Direction != 0)
+				Score += 120.0f;
+		}
+		if(PreferHammerRescue)
+		{
+			if(Input.m_Hook != 0)
+				Score += 520.0f;
+			if(!UsesHammer && !Eval.m_CanHammerOwnerEnd && Input.m_Direction != DirToOwner)
+				Score += 90.0f;
+		}
+		if(GoresMode && !OwnerFrozenStart)
+		{
+			if(Input.m_Hook != 0)
+				Score += 820.0f;
+			if(Eval.m_HookedOwner)
+				Score += 1200.0f;
+		}
+		if(OwnerFrozenStart)
+		{
+			if(Eval.m_CanHammerOwnerEnd)
+				Score -= 280.0f;
+			else if(Eval.m_CanHookOwnerEnd)
+				Score -= 170.0f;
+			if(Eval.m_HookedOwner && Eval.m_DummySafeEnd)
+				Score -= 120.0f;
+			if(DummySafeNow && !Eval.m_DummySafeEnd && !Eval.m_HookedOwner && !Eval.m_CanHammerOwnerEnd && !Eval.m_CanHookOwnerEnd)
+				Score += 280.0f;
+			if(DummySafeNow && DummyMoveDist > 52.0f && !Eval.m_HookedOwner && !Eval.m_CanHammerOwnerEnd && !Eval.m_CanHookOwnerEnd)
+				Score += 180.0f;
+			if(DummySafeNow && Input.m_Jump != 0 && !Eval.m_CanHammerOwnerEnd && !Eval.m_CanHookOwnerEnd)
+				Score += 220.0f;
+		}
+		if(GoresMode && OwnerFrozenStart)
+		{
+			const int StableSimTicks = std::max(8, RescueSimTicks - 2);
+			if(CompanionRescueStaysUnfrozenAfterTicks(pGameClient, DummyCid, OwnerCid, Input, StableSimTicks, 2))
+				Score -= 260.0f;
+			else
+				Score += 4600.0f;
+		}
+		if(GoresMode && Input.m_Hook != 0 && !Eval.m_HookedOwner && !Eval.m_HookedGround)
+			Score += 140.0f;
+
+		*pOutScore = Score;
+		return true;
+	};
+
+	float BaseScore = 0.0f;
+	const bool HasBaseScore = EvaluateRescueScore(pGameClient->m_DummyInput, 120.0f, false, &BaseScore);
+
+	float BestScore = 1e18f;
+	bool Found = false;
+	CNetObj_PlayerInput BestInput = pGameClient->m_DummyInput;
+
+	for(const SRescueCandidate &Candidate : vCandidates)
+	{
+		float Score = 0.0f;
+		if(!EvaluateRescueScore(Candidate.m_Input, Candidate.m_Bias, Candidate.m_UsesHammer, &Score))
+			continue;
+
+		if(!Found || Score < BestScore)
+		{
+			Found = true;
+			BestScore = Score;
+			BestInput = Candidate.m_Input;
+		}
+	}
+
+	if(!Found)
+		return false;
+	if(HasBaseScore && BestScore + 0.001f >= BaseScore)
+		return false;
+
+	Out = BestInput;
+	return true;
+}
+
+bool CompanionEnsureFollowRoute(CGameClient *pGameClient, int DummyCid, vec2 DummyPos, vec2 GoalPos, bool ForceRebuild, bool ComeMode, vec2 *pOutStep)
+{
+	if(!pGameClient || !pOutStep)
+		return false;
+
+	const int NowTick = pGameClient->Client()->GameTick(!g_Config.m_ClDummy);
+	if(pGameClient->m_CompanionRouteHasPrevPos)
+	{
+		const float Moved = distance(DummyPos, pGameClient->m_CompanionRouteLastDummyPos);
+		const float DistToStep = (pGameClient->m_CompanionRouteNextIndex < pGameClient->m_CompanionRouteLen) ? distance(DummyPos, pGameClient->m_aCompanionRoutePoints[pGameClient->m_CompanionRouteNextIndex]) : 0.0f;
+		if(Moved < 2.0f && DistToStep > 22.0f)
+			pGameClient->m_CompanionRouteStuckTicks++;
+		else
+			pGameClient->m_CompanionRouteStuckTicks = 0;
+	}
+	else
+	{
+		pGameClient->m_CompanionRouteStuckTicks = 0;
+	}
+
+	bool NeedRebuild = ForceRebuild || pGameClient->m_CompanionRouteLen < 2 || pGameClient->m_CompanionRouteNextIndex >= pGameClient->m_CompanionRouteLen;
+	if(!NeedRebuild)
+	{
+		if(distance(GoalPos, pGameClient->m_CompanionRouteGoal) > 64.0f)
+			NeedRebuild = true;
+		else if((NowTick - pGameClient->m_CompanionRouteBuildTick > 90) && distance(GoalPos, pGameClient->m_CompanionRouteGoal) > 28.0f)
+			NeedRebuild = true;
+		else if(pGameClient->m_CompanionRouteStuckTicks > 20)
+			NeedRebuild = true;
+		else if(distance(DummyPos, pGameClient->m_aCompanionRoutePoints[pGameClient->m_CompanionRouteNextIndex]) > 164.0f)
+			NeedRebuild = true;
+	}
+
+	if(NeedRebuild)
+	{
+		std::vector<vec2> vRoute;
+		if(!CompanionBuildFollowRoute(pGameClient->Collision(), DummyPos, GoalPos, ComeMode, vRoute))
+		{
+			pGameClient->CompanionResetFollowRoute();
+			return false;
+		}
+
+		const float FreezeSeconds = CompanionEstimateRouteFreezeSeconds(pGameClient, DummyCid, vRoute);
+		if(FreezeSeconds > 3.1f)
+		{
+			vec2 aSafeRoute[CGameClient::COMPANION_ROUTE_CACHE_POINTS];
+			int SafeCount = 0;
+			vec2 SafeStep = GoalPos;
+			if(CompanionBuildPathRoute(pGameClient->Collision(), DummyPos, GoalPos, &SafeStep, aSafeRoute, (int)std::size(aSafeRoute), &SafeCount) && SafeCount >= 2)
+			{
+				vRoute.clear();
+				vRoute.reserve(SafeCount);
+				for(int i = 0; i < SafeCount; i++)
+					vRoute.push_back(aSafeRoute[i]);
+			}
+		}
+
+		pGameClient->m_CompanionRouteLen = 0;
+		for(const vec2 &Pos : vRoute)
+		{
+			if(pGameClient->m_CompanionRouteLen >= (int)pGameClient->m_aCompanionRoutePoints.size())
+				break;
+			pGameClient->m_aCompanionRoutePoints[pGameClient->m_CompanionRouteLen++] = Pos;
+		}
+		pGameClient->m_CompanionRouteNextIndex = pGameClient->m_CompanionRouteLen >= 2 ? 1 : 0;
+		pGameClient->m_CompanionRouteGoal = GoalPos;
+		pGameClient->m_CompanionRouteBuildTick = NowTick;
+		pGameClient->m_CompanionRouteStuckTicks = 0;
+	}
+
+	if(pGameClient->m_CompanionRouteLen < 2)
+		return false;
+
+	while(pGameClient->m_CompanionRouteNextIndex + 1 < pGameClient->m_CompanionRouteLen &&
+		distance(DummyPos, pGameClient->m_aCompanionRoutePoints[pGameClient->m_CompanionRouteNextIndex]) < 26.0f)
+	{
+		pGameClient->m_CompanionRouteNextIndex++;
+	}
+
+	const int StepIndex = std::clamp(pGameClient->m_CompanionRouteNextIndex, 1, pGameClient->m_CompanionRouteLen - 1);
+	*pOutStep = pGameClient->m_aCompanionRoutePoints[StepIndex];
+
+	pGameClient->CompanionClearPath();
+	pGameClient->CompanionPushPathPoint(DummyPos);
+	for(int i = StepIndex; i < pGameClient->m_CompanionRouteLen && (i - StepIndex) < CGameClient::COMPANION_MAX_PATH_POINTS_PUBLIC; i++)
+		pGameClient->CompanionPushPathPoint(pGameClient->m_aCompanionRoutePoints[i]);
+
+	pGameClient->m_CompanionRouteLastDummyPos = DummyPos;
+	pGameClient->m_CompanionRouteHasPrevPos = true;
+	return true;
+}
+
+bool CompanionBuildLocalInput(CGameClient *pGameClient, CNetObj_PlayerInput &Out)
+{
+	if(!pGameClient || !pGameClient->Client()->DummyConnected())
+		return false;
+
+	const int MainOwnerTee = std::clamp(g_Config.m_ClDummy, 0, NUM_DUMMIES - 1);
+	const int CompanionTee = !MainOwnerTee;
+	const int MainOwnerCid = pGameClient->m_aLocalIds[MainOwnerTee];
+	const int DummyCid = pGameClient->m_aLocalIds[CompanionTee];
+	if(MainOwnerCid < 0 || DummyCid < 0)
+	{
+		pGameClient->CompanionResetFollowRoute();
+		return false;
+	}
+
+	CCharacter *pDummyChar = pGameClient->m_RegularPredictedWorld.GetCharacterById(DummyCid);
+	CCharacter *pMainOwnerChar = pGameClient->m_RegularPredictedWorld.GetCharacterById(MainOwnerCid);
+	if(!pDummyChar || !pMainOwnerChar)
+	{
+		pGameClient->CompanionResetFollowRoute();
+		return false;
+	}
+
+	const CCollision *pCollision = pGameClient->Collision();
+	if(!pCollision)
+		return false;
+
+	if(pGameClient->m_CompanionForceComeTicks > 0)
+		pGameClient->m_CompanionForceComeTicks--;
+	const bool ForceComeActive = pGameClient->m_CompanionForceComeTicks > 0;
+
+	const vec2 DummyPos = pDummyChar->GetPos();
+	const vec2 DummyVel = pDummyChar->Core()->m_Vel;
+	const vec2 MainOwnerPos = pMainOwnerChar->GetPos();
+	const vec2 MainOwnerVel = pMainOwnerChar->Core()->m_Vel;
+	const int CompanionMode = std::clamp(g_Config.m_ClZzCompanionMode, static_cast<int>(COMPANION_MODE_PVP), static_cast<int>(COMPANION_MODE_GORES));
+	const bool GoresMode = CompanionMode == COMPANION_MODE_GORES;
+	const bool MainOwnerDangerStart = CompanionCharacterDanger(pCollision, pMainOwnerChar);
+	const bool MainOwnerFrozenStart = CompanionCharacterFrozen(pMainOwnerChar);
+	const int MainOwnerDangerTick = CompanionPredictDangerTick(pGameClient, MainOwnerCid, 18, nullptr);
+	const bool RescueOnlyFrozen = g_Config.m_ClZzCompanionRescueOnlyFrozen != 0;
+	const bool MainOwnerDangerMode = MainOwnerDangerStart || (!RescueOnlyFrozen && MainOwnerDangerTick < 13);
+	int OwnerCid = MainOwnerCid;
+	CCharacter *pOwnerChar = pMainOwnerChar;
+	vec2 OwnerPos = MainOwnerPos;
+	vec2 OwnerVel = MainOwnerVel;
+	bool OwnerDangerStart = MainOwnerDangerStart;
+	bool OwnerDangerMode = MainOwnerDangerMode;
+	const float FollowRadius = (float)std::clamp(g_Config.m_ClZzCompanionFollowTiles, 5, 200) * 32.0f;
+	const float PreferredSpacing = (float)std::clamp(g_Config.m_ClZzCompanionSpacingTiles, 1, 20) * 32.0f;
+	float GoresMinDist = (float)std::clamp(g_Config.m_ClZzCompanionGoresMinTiles, 3, 20) * 32.0f;
+	float GoresMaxDist = (float)std::clamp(maximum(g_Config.m_ClZzCompanionGoresMaxTiles, g_Config.m_ClZzCompanionGoresMinTiles), 4, 30) * 32.0f;
+	if(GoresMode)
+	{
+		const float PreferredDist = 4.0f * 32.0f;
+		GoresMinDist = minimum(GoresMinDist, PreferredDist);
+		GoresMaxDist = maximum(GoresMinDist + 24.0f, minimum(GoresMaxDist, PreferredDist + 48.0f));
+	}
+	if(GoresMode && g_Config.m_ClZzCompanionGoresRescueAll)
+	{
+		int GoresRescueCid = -1;
+		vec2 GoresRescuePos(0.0f, 0.0f);
+		const float GoresMaxDummyDist = maximum(640.0f, GoresMaxDist * 3.20f);
+		const float GoresMaxOwnerDist = maximum(820.0f, GoresMaxDist * 3.80f);
+		if(CompanionFindGoresRescueTarget(pGameClient, DummyCid, MainOwnerCid, DummyPos, MainOwnerPos, GoresMaxDummyDist, GoresMaxOwnerDist, &GoresRescueCid, &GoresRescuePos))
+		{
+			CCharacter *pGoresRescueChar = pGameClient->m_RegularPredictedWorld.GetCharacterById(GoresRescueCid);
+			if(pGoresRescueChar)
+			{
+				OwnerCid = GoresRescueCid;
+				pOwnerChar = pGoresRescueChar;
+				OwnerPos = pGoresRescueChar->GetPos();
+				OwnerVel = pGoresRescueChar->Core()->m_Vel;
+				OwnerDangerStart = CompanionCharacterDanger(pCollision, pGoresRescueChar) || CompanionCharacterFrozen(pGoresRescueChar);
+				const int GoresDangerTick = CompanionPredictDangerTick(pGameClient, GoresRescueCid, 18, nullptr);
+				OwnerDangerMode = OwnerDangerStart || (!RescueOnlyFrozen && GoresDangerTick < 13);
+			}
+		}
+	}
+	else if(g_Config.m_ClZzCompanionNoAggroTeam && !MainOwnerDangerMode)
+	{
+		int TeamRescueCid = -1;
+		vec2 TeamRescuePos(0.0f, 0.0f);
+		if(CompanionFindRescueTeammate(pGameClient, DummyCid, MainOwnerCid, DummyPos, MainOwnerPos, FollowRadius * 1.35f, FollowRadius * 1.85f, &TeamRescueCid, &TeamRescuePos))
+		{
+			CCharacter *pTeamRescueChar = pGameClient->m_RegularPredictedWorld.GetCharacterById(TeamRescueCid);
+			if(pTeamRescueChar)
+			{
+				const bool TeamDangerStart = CompanionCharacterDanger(pCollision, pTeamRescueChar);
+				const int TeamDangerTick = CompanionPredictDangerTick(pGameClient, TeamRescueCid, 18, nullptr);
+				if(TeamDangerStart || (!RescueOnlyFrozen && TeamDangerTick < 13))
+				{
+					OwnerCid = TeamRescueCid;
+					pOwnerChar = pTeamRescueChar;
+					OwnerPos = pTeamRescueChar->GetPos();
+					OwnerVel = pTeamRescueChar->Core()->m_Vel;
+					OwnerDangerStart = TeamDangerStart;
+					OwnerDangerMode = true;
+				}
+			}
+		}
+	}
+
+	const bool StayMode = pGameClient->m_CompanionStayMode;
+	const float StayAlertRadius = maximum(280.0f, FollowRadius);
+	bool StayEnemyInZone = false;
+	bool StayFrozenInZone = false;
+	if(StayMode)
+	{
+		for(int ClientId = 0; ClientId < MAX_CLIENTS; ClientId++)
+		{
+			if(ClientId == DummyCid || !pGameClient->m_Snap.m_aCharacters[ClientId].m_Active || pGameClient->m_aClients[ClientId].m_Spec || pGameClient->m_aClients[ClientId].m_Paused)
+				continue;
+			CCharacter *pChar = pGameClient->m_RegularPredictedWorld.GetCharacterById(ClientId);
+			if(!pChar)
+				continue;
+			const vec2 Pos = pChar->GetPos();
+			if(distance(Pos, pGameClient->m_CompanionStayPos) > StayAlertRadius)
+				continue;
+
+			const bool Frozen = CompanionCharacterFrozen(pChar);
+			if(Frozen && ClientId != MainOwnerCid)
+				StayFrozenInZone = true;
+			if(ClientId != MainOwnerCid && ClientId != OwnerCid && !Frozen)
+			{
+				const bool SameTeam = pGameClient->IsTeamPlay() &&
+					pGameClient->m_aClients[ClientId].m_Team != TEAM_SPECTATORS &&
+					pGameClient->m_aClients[ClientId].m_Team == pGameClient->m_aClients[MainOwnerCid].m_Team;
+				if(!SameTeam)
+					StayEnemyInZone = true;
+			}
+		}
+	}
+	const bool StayTriggered = StayEnemyInZone || StayFrozenInZone || MainOwnerFrozenStart;
+	const bool StayPassiveHold = StayMode && !StayTriggered;
+	if(StayPassiveHold)
+	{
+		OwnerCid = MainOwnerCid;
+		pOwnerChar = pMainOwnerChar;
+		OwnerPos = pGameClient->m_CompanionStayPos;
+		OwnerVel = vec2(0.0f, 0.0f);
+		OwnerDangerStart = false;
+		OwnerDangerMode = false;
+	}
+
+	const bool DummyDangerStartRaw = CompanionCharacterDanger(pCollision, pDummyChar);
+	const bool DummyFrozenNow = CompanionCharacterFrozen(pDummyChar);
+	if(DummyFrozenNow)
+		pGameClient->m_CompanionFrozenTicks++;
+	else
+		pGameClient->m_CompanionFrozenTicks = 0;
+	const int FreezeToleranceTicks = round_to_int((float)std::max(1, pGameClient->Client()->GameTickSpeed()) * 3.1f);
+	const bool ShortFreezeAllowed = DummyFrozenNow && !OwnerDangerMode && pGameClient->m_CompanionFrozenTicks <= FreezeToleranceTicks;
+	const bool DummyDangerStart = DummyDangerStartRaw && !ShortFreezeAllowed;
+	const bool OwnerFrozenStart = CompanionCharacterFrozen(pOwnerChar);
+	const bool MainOwnerAliveNow = !CompanionCharacterFrozen(pMainOwnerChar);
+	const bool AllowHookMainOwner = !(GoresMode && OwnerCid == MainOwnerCid && MainOwnerAliveNow);
+	const bool HookingOwnerNow = AllowHookMainOwner && pDummyChar->Core()->HookedPlayer() == OwnerCid;
+	const float HookLen = CompanionHookLengthForCid(pGameClient, DummyCid);
+	const bool DummySafeNow = CompanionSafeStandPos(pCollision, DummyPos);
+	const float OwnerDistStart = distance(DummyPos, OwnerPos);
+	const float MainOwnerDistStart = distance(DummyPos, MainOwnerPos);
+	vec2 DummyDangerPos = DummyPos;
+	const int DummyDangerTick = CompanionPredictDangerTick(pGameClient, DummyCid, 14, &DummyDangerPos);
+	const bool DummyDangerMode = DummyDangerStart || (!ShortFreezeAllowed && DummyDangerTick < 8);
+	const bool DummyPanicMode = !OwnerDangerMode && (DummyDangerStart || (!ShortFreezeAllowed && DummyDangerTick < 5));
+	const bool HasDummyDangerPos = DummyDangerTick < 999;
+
+	auto StoreCompanionPath = [&](vec2 StepPos, vec2 AnchorPos, vec2 RescuePos, bool IncludeOwner) {
+		pGameClient->CompanionClearPath();
+		pGameClient->CompanionPushPathPoint(DummyPos);
+		pGameClient->CompanionPushPathPoint(StepPos);
+		pGameClient->CompanionPushPathPoint(AnchorPos);
+		pGameClient->CompanionPushPathPoint(RescuePos);
+		if(IncludeOwner)
+			pGameClient->CompanionPushPathPoint(OwnerPos);
+	};
+
+	vec2 HammerAimDir(0.0f, -1.0f);
+	const bool HammerReady = pDummyChar->GetReloadTimer() <= 0 && !pDummyChar->HammerHitDisabled();
+	const bool CanHammerOwnerNow = HammerReady && CompanionCanHammerOwnerNow(pGameClient, DummyCid, OwnerCid, DummyPos, OwnerPos, &HammerAimDir);
+	vec2 HookOwnerAimDir(0.0f, -1.0f);
+	const bool CanHookOwnerNow = AllowHookMainOwner && CompanionCanHookOwnerFrom(pGameClient, DummyPos, OwnerCid, OwnerPos, HookLen, &HookOwnerAimDir);
+	vec2 ImmediateRescueTarget = OwnerPos;
+	{
+		vec2 RescueBias = length(DummyPos - OwnerPos) > 0.001f ? normalize(DummyPos - OwnerPos) : vec2(0.0f, -1.0f);
+		CompanionFindNearestSafePos(pCollision, OwnerPos, RescueBias, &ImmediateRescueTarget);
+	}
+	if(!StayPassiveHold && OwnerDangerMode && (DummySafeNow || HookingOwnerNow || CanHammerOwnerNow || CanHookOwnerNow))
+	{
+		if(CompanionBuildDirectRescueInput(pGameClient, DummyCid, OwnerCid, ImmediateRescueTarget, GoresMode, Out))
+		{
+			vec2 ImmediateStep = ImmediateRescueTarget;
+			if(!CompanionBuildPathStep(pCollision, DummyPos, ImmediateRescueTarget, &ImmediateStep))
+			{
+				if(!CompanionFindLocalViaPos(pCollision, DummyPos, ImmediateRescueTarget, &ImmediateStep))
+					ImmediateStep = ImmediateRescueTarget;
+			}
+			StoreCompanionPath(ImmediateStep, ImmediateRescueTarget, ImmediateRescueTarget, true);
+			return true;
+		}
+	}
+
+	if(!StayPassiveHold && !GoresMode && g_Config.m_ClZzCompanionFightMode && !OwnerDangerMode && !DummyDangerMode)
+	{
+		if(CompanionBuildFightInput(pGameClient, DummyCid, OwnerCid, Out))
+		{
+			pGameClient->CompanionClearPath();
+			pGameClient->CompanionPushPathPoint(DummyPos);
+			pGameClient->CompanionPushPathPoint(OwnerPos);
+			return true;
+		}
+	}
+
+	vec2 GoalPos = StayPassiveHold ? pGameClient->m_CompanionStayPos : OwnerPos;
+	vec2 RescueTargetPos = GoalPos;
+	vec2 SafeOwnerPos = GoalPos;
+	vec2 BiasDir = normalize(vec2(OwnerPos.x - DummyPos.x, OwnerPos.y - DummyPos.y));
+	if(length(BiasDir) < 0.001f)
+		BiasDir = vec2(0.0f, -1.0f);
+	vec2 MoveGoalPos = GoalPos;
+
+	if(StayPassiveHold)
+	{
+		vec2 StayBias = length(DummyPos - pGameClient->m_CompanionStayPos) > 0.001f ? normalize(pGameClient->m_CompanionStayPos - DummyPos) : vec2(0.0f, -1.0f);
+		if(!CompanionFindNearestSafePos(pCollision, pGameClient->m_CompanionStayPos, StayBias, &GoalPos))
+			GoalPos = pGameClient->m_CompanionStayPos;
+	}
+	else if(DummyDangerMode && !OwnerDangerMode)
+	{
+		vec2 EscapeBias = length(DummyVel) > 0.001f ? -normalize(DummyVel) : normalize(DummyPos - OwnerPos);
+		if(length(EscapeBias) < 0.001f)
+			EscapeBias = vec2(0.0f, -1.0f);
+		if(HasDummyDangerPos && length(DummyPos - DummyDangerPos) > 0.001f)
+		{
+			vec2 DangerAway = normalize(DummyPos - DummyDangerPos);
+			EscapeBias = normalize(EscapeBias + DangerAway * 0.70f + vec2(0.0f, -0.45f));
+		}
+		if(!CompanionFindNearestSafePos(pCollision, DummyPos, EscapeBias, &GoalPos))
+			GoalPos = OwnerPos;
+	}
+	else if(OwnerDangerMode)
+	{
+		bool FoundAnchor = false;
+		float BestAnchorScore = 1e18f;
+		vec2 BestAnchor = OwnerPos;
+		auto ConsiderAnchor = [&](vec2 AnchorPos, bool HammerAnchor) {
+			float Score = CompanionAnchorTravelScore(pCollision, DummyPos, AnchorPos);
+			Score += distance(AnchorPos, OwnerPos) * 0.15f;
+			if(HammerAnchor)
+				Score -= 26.0f;
+			if(AnchorPos.y < OwnerPos.y + 12.0f)
+				Score -= 12.0f;
+			if(AnchorPos.y > OwnerPos.y + 36.0f)
+				Score += 20.0f;
+			if(!FoundAnchor || Score < BestAnchorScore)
+			{
+				FoundAnchor = true;
+				BestAnchorScore = Score;
+				BestAnchor = AnchorPos;
+			}
+		};
+
+		if(DummySafeNow && !DummyDangerMode)
+		{
+			float Score = distance(DummyPos, OwnerPos) * 0.12f;
+			if(DummyPos.y < OwnerPos.y + 18.0f)
+				Score -= 18.0f;
+			if(CanHammerOwnerNow)
+				Score -= 60.0f;
+			else if(CanHookOwnerNow)
+				Score -= 42.0f;
+			ConsiderAnchor(DummyPos, CanHammerOwnerNow);
+			if(Score < BestAnchorScore)
+			{
+				FoundAnchor = true;
+				BestAnchorScore = Score;
+				BestAnchor = DummyPos;
+			}
+		}
+
+		vec2 HammerAnchor;
+		if(HammerReady && CompanionFindHammerAnchor(pGameClient, DummyPos, DummyCid, OwnerCid, OwnerPos, &HammerAnchor))
+			ConsiderAnchor(HammerAnchor, true);
+
+		vec2 RescueAnchor;
+		if(CompanionFindRescueAnchor(pGameClient, DummyPos, OwnerCid, OwnerPos, HookLen, &RescueAnchor))
+			ConsiderAnchor(RescueAnchor, false);
+
+		if(FoundAnchor)
+			GoalPos = BestAnchor;
+		else if(!CompanionFindNearestSafePos(pCollision, OwnerPos, BiasDir, &SafeOwnerPos))
+			GoalPos = OwnerPos - vec2(0.0f, 48.0f);
+		else
+			GoalPos = SafeOwnerPos;
+
+		const vec2 RescueBias = length(GoalPos - OwnerPos) > 0.001f ? normalize(GoalPos - OwnerPos) : BiasDir;
+		if(!CompanionFindNearestSafePos(pCollision, OwnerPos, RescueBias, &RescueTargetPos))
+			RescueTargetPos = GoalPos;
+	}
+	else if(GoresMode)
+	{
+		vec2 ToOwnerDir = length(MainOwnerPos - DummyPos) > 0.001f ? normalize(MainOwnerPos - DummyPos) : vec2(0.0f, 0.0f);
+		if(length(ToOwnerDir) < 0.001f)
+			ToOwnerDir = length(MainOwnerVel) > 0.001f ? normalize(MainOwnerVel) : vec2(1.0f, 0.0f);
+		vec2 MoveDir = ToOwnerDir;
+		if(MainOwnerDistStart < GoresMinDist - 8.0f)
+			MoveDir = -ToOwnerDir;
+		const float DesiredDist = std::clamp(4.0f * 32.0f, GoresMinDist, GoresMaxDist);
+		vec2 BandGoal = MainOwnerPos - MoveDir * DesiredDist;
+		BandGoal.y -= 28.0f;
+		vec2 BandBias = normalize(vec2(MoveDir.x * 0.35f, -1.0f));
+		if(!CompanionFindNearestSafePos(pCollision, BandGoal, BandBias, &GoalPos))
+		{
+			vec2 FlatBandGoal = MainOwnerPos - MoveDir * DesiredDist;
+			if(!CompanionFindNearestSafePos(pCollision, FlatBandGoal, vec2(0.0f, -1.0f), &GoalPos))
+				GoalPos = BandGoal;
+		}
+	}
+	else if(OwnerDistStart < PreferredSpacing * 0.82f)
+	{
+		vec2 AwayDir = length(DummyPos - OwnerPos) > 0.001f ? normalize(DummyPos - OwnerPos) : vec2(OwnerVel.x >= 0.0f ? -1.0f : 1.0f, 0.0f);
+		vec2 Desired = OwnerPos + AwayDir * PreferredSpacing;
+		if(!CompanionFindNearestSafePos(pCollision, Desired, AwayDir, &GoalPos))
+			GoalPos = Desired;
+	}
+	else if(distance(DummyPos, OwnerPos) > FollowRadius)
+	{
+		const float Trail = maximum(64.0f, minimum(PreferredSpacing, FollowRadius * 0.92f));
+		if(!CompanionFindFollowAnchor(pGameClient, DummyPos, OwnerPos, OwnerVel, FollowRadius, Trail, &GoalPos))
+		{
+			vec2 TrailDir = length(OwnerVel) > 0.001f ? normalize(OwnerVel) : normalize(OwnerPos - DummyPos);
+			if(length(TrailDir) < 0.001f)
+				TrailDir = vec2(1.0f, 0.0f);
+			vec2 FollowPos = OwnerPos - TrailDir * Trail;
+			if(CompanionFindNearestSafePos(pCollision, FollowPos, -TrailDir, &GoalPos))
+			{
+			}
+			else
+			{
+				GoalPos = OwnerPos;
+			}
+		}
+	}
+	else
+	{
+		const float Trail = maximum(40.0f, minimum(PreferredSpacing, FollowRadius * 0.88f));
+		if(!CompanionFindFollowAnchor(pGameClient, DummyPos, OwnerPos, OwnerVel, FollowRadius, Trail, &GoalPos))
+		{
+			vec2 TrailDir = length(OwnerVel) > 0.001f ? normalize(OwnerVel) : normalize(OwnerPos - DummyPos);
+			if(length(TrailDir) < 0.001f)
+				TrailDir = vec2(1.0f, 0.0f);
+			vec2 FollowPos = OwnerPos - TrailDir * Trail;
+			if(CompanionFindNearestSafePos(pCollision, FollowPos, -TrailDir, &GoalPos))
+			{
+			}
+		}
+	}
+
+	const bool NeedChaseOwner = ForceComeActive || StayPassiveHold || OwnerDistStart > FollowRadius * 0.85f || OwnerDistStart < PreferredSpacing * 0.75f;
+	bool UsedCachedFollowRoute = false;
+	const bool NeedRescueFollowRoute = OwnerDangerMode && OwnerFrozenStart;
+	if(!GoresMode && !DummyDangerMode && NeedChaseOwner && (!OwnerDangerMode || NeedRescueFollowRoute))
+	{
+		UsedCachedFollowRoute = CompanionEnsureFollowRoute(pGameClient, DummyCid, DummyPos, GoalPos, ForceComeActive || NeedRescueFollowRoute, ForceComeActive, &MoveGoalPos);
+	}
+	else if(!OwnerDangerMode && !DummyDangerMode)
+	{
+		pGameClient->CompanionResetFollowRoute();
+	}
+
+	if(!UsedCachedFollowRoute && GoresMode && !OwnerDangerMode)
+	{
+		if(!CompanionBuildGoresPathStep(pCollision, DummyPos, GoalPos, MainOwnerPos, GoresMinDist, GoresMaxDist, &MoveGoalPos))
+		{
+			if(!CompanionBuildPathStep(pCollision, DummyPos, GoalPos, &MoveGoalPos))
+			{
+				if(!CompanionFindLocalViaPos(pCollision, DummyPos, GoalPos, &MoveGoalPos))
+					MoveGoalPos = GoalPos;
+			}
+		}
+	}
+	else if(!UsedCachedFollowRoute && !CompanionBuildPathStep(pCollision, DummyPos, GoalPos, &MoveGoalPos))
+	{
+		if(!CompanionFindLocalViaPos(pCollision, DummyPos, GoalPos, &MoveGoalPos))
+			MoveGoalPos = GoalPos;
+	}
+	bool GoalFreezeZone = false;
+	CompanionFollowPassablePos(pCollision, MoveGoalPos, &GoalFreezeZone);
+
+	const vec2 GoalDir = length(MoveGoalPos - DummyPos) > 0.001f ? normalize(MoveGoalPos - DummyPos) : vec2(0.0f, -1.0f);
+	const int PreferredDir = absolute(MoveGoalPos.x - DummyPos.x) > 8.0f ? (MoveGoalPos.x > DummyPos.x ? 1 : -1) : 0;
+	const bool WantJump = (!OwnerFrozenStart && (MoveGoalPos.y < DummyPos.y - 18.0f || DummyDangerMode || DummyVel.y > 6.5f)) || (OwnerDangerMode && MoveGoalPos.y < DummyPos.y - 28.0f && !DummySafeNow);
+	const bool PathNeedsBypass = distance(MoveGoalPos, GoalPos) > 28.0f;
+	const float FollowDistRef = (GoresMode && !OwnerDangerMode) ? GoresMaxDist : FollowRadius;
+	const float FollowDistNow = (GoresMode && !OwnerDangerMode) ? MainOwnerDistStart : OwnerDistStart;
+	const bool FollowHookAllowed = OwnerDangerMode || DummyDangerMode || FollowDistNow > FollowDistRef * 1.10f || GoalDir.y < -0.35f || DummyVel.y > 8.0f || PathNeedsBypass;
+
+	std::vector<SCompanionLocalAction> vActions;
+	vActions.reserve(24);
+	auto AddAction = [&](int Direction, bool Jump, bool Hook, vec2 AimDir, bool HookOwner = false, vec2 HookPos = vec2(0.0f, 0.0f)) {
+		SCompanionLocalAction Candidate;
+		Candidate.m_Direction = std::clamp(Direction, -1, 1);
+		Candidate.m_Jump = Jump;
+		Candidate.m_Hook = Hook;
+		Candidate.m_HookOwner = HookOwner;
+		Candidate.m_AimDir = length(AimDir) > 0.001f ? normalize(AimDir) : vec2(0.0f, -1.0f);
+		Candidate.m_HookPos = HookPos;
+		for(const SCompanionLocalAction &Existing : vActions)
+		{
+			if(Existing.m_Direction != Candidate.m_Direction || Existing.m_Jump != Candidate.m_Jump || Existing.m_Hook != Candidate.m_Hook || Existing.m_HookOwner != Candidate.m_HookOwner)
+				continue;
+			if(distance(Existing.m_AimDir, Candidate.m_AimDir) < 0.02f && distance(Existing.m_HookPos, Candidate.m_HookPos) < 6.0f)
+				return;
+		}
+		vActions.push_back(Candidate);
+	};
+
+	AddAction(PreferredDir, false, false, GoalDir);
+	AddAction(0, false, false, GoalDir);
+	if(WantJump)
+	{
+		AddAction(PreferredDir, true, false, GoalDir);
+		AddAction(0, true, false, GoalDir);
+	}
+
+	auto AddHookAction = [&](vec2 AimDir, bool AllowOwner, bool PreferJump) {
+		vec2 HookPos;
+		bool HooksOwner = false;
+		if(!CompanionResolveHookTarget(pGameClient, DummyPos, AimDir, HookLen, OwnerCid, OwnerPos, AllowOwner, &HookPos, &HooksOwner))
+			return;
+		if(HooksOwner && GoresMode && !OwnerFrozenStart)
+			return;
+		if(GoresMode && !HooksOwner)
+		{
+			if(CompanionDangerPos(pCollision, HookPos) || CompanionDangerPos(pCollision, HookPos + vec2(0.0f, 14.0f)) || CompanionDangerPos(pCollision, HookPos - vec2(0.0f, 14.0f)))
+				return;
+			if(HookPos.y < DummyPos.y - 22.0f && CompanionDangerPath(pCollision, DummyPos, HookPos))
+				return;
+		}
+		AddAction(PreferredDir, PreferJump, true, AimDir, HooksOwner, HookPos);
+		AddAction(0, PreferJump, true, AimDir, HooksOwner, HookPos);
+	};
+
+	if(OwnerDangerMode || DummyDangerMode || GoalDir.y < -0.12f || DummyVel.y > 6.5f)
+	{
+		AddHookAction(vec2(0.0f, -1.0f), false, false);
+		AddHookAction(normalize(vec2((float)PreferredDir * 0.35f, -1.0f)), false, false);
+		AddHookAction(normalize(vec2((float)PreferredDir * 0.2f, -1.0f)), false, true);
+	}
+	if(FollowHookAllowed)
+		AddHookAction(GoalDir, OwnerDangerMode, WantJump);
+	if(OwnerDangerMode)
+		AddHookAction(GoalPos - DummyPos, false, false);
+	if(OwnerDangerMode)
+		AddHookAction(OwnerPos - DummyPos, true, WantJump);
+	if(DummyPanicMode)
+	{
+		const int VelDir = DummyVel.x > 0.75f ? 1 : (DummyVel.x < -0.75f ? -1 : 0);
+		const int EscapeDir = PreferredDir != 0 ? PreferredDir : (VelDir != 0 ? -VelDir : 0);
+		const vec2 PanicGoalAim = length(GoalPos - DummyPos) > 0.001f ? normalize(GoalPos - DummyPos) : vec2(0.0f, -1.0f);
+		AddAction(EscapeDir, true, false, vec2((float)EscapeDir * 0.3f, -1.0f));
+		AddAction(-1, true, false, vec2(-0.62f, -1.0f));
+		AddAction(1, true, false, vec2(0.62f, -1.0f));
+		AddHookAction(vec2(0.0f, -1.0f), false, true);
+		AddHookAction(normalize(vec2(-0.65f, -1.0f)), false, true);
+		AddHookAction(normalize(vec2(0.65f, -1.0f)), false, true);
+		AddHookAction(PanicGoalAim, false, true);
+	}
+
+	float BestScore = 1e18f;
+	bool Found = false;
+	SCompanionLocalAction BestAction;
+	const int SimTicks = OwnerDangerMode ? 10 : (DummyPanicMode ? 14 : (DummyDangerMode ? 11 : 8));
+	const bool RejectNewDummyDanger = !DummyDangerStart && !DummyPanicMode;
+	const bool RejectNewOwnerDanger = !OwnerDangerStart;
+	const float DummyDangerDistStart = HasDummyDangerPos ? distance(DummyPos, DummyDangerPos) : 0.0f;
+
+	for(const SCompanionLocalAction &Action : vActions)
+	{
+		SCompanionLocalEval Eval;
+		if(!CompanionSimulateAction(pGameClient, DummyCid, OwnerCid, pGameClient->m_DummyInput, Action, SimTicks, HookLen, DummyDangerStart, OwnerDangerStart, RejectNewDummyDanger, RejectNewOwnerDanger, &Eval))
+			continue;
+
+		float Score = distance(Eval.m_DummyFinalPos, GoalPos);
+		if(GoresMode)
+			Score += distance(Eval.m_DummyFinalPos, MoveGoalPos) * 1.05f;
+		Score += Action.m_Jump ? 6.0f : 0.0f;
+		Score += Action.m_Hook ? 10.0f : 0.0f;
+		Score += (Action.m_Hook && !Action.m_HookOwner) ? distance(DummyPos, Action.m_HookPos) * 0.05f : 0.0f;
+
+		if(Eval.m_DummyDangerEnd)
+		{
+			float DangerPenalty = DummyDangerStart ? 120.0f : 500.0f;
+			if(ForceComeActive)
+			{
+				if(Eval.m_MaxDummyFrozenTicks <= FreezeToleranceTicks)
+					DangerPenalty = 0.0f;
+				else
+					DangerPenalty = 900.0f + (float)(Eval.m_MaxDummyFrozenTicks - FreezeToleranceTicks) * 5.0f;
+			}
+			else if(!OwnerDangerMode && !DummyPanicMode && (ShortFreezeAllowed || GoalFreezeZone))
+				DangerPenalty *= 0.22f;
+			Score += DangerPenalty;
+		}
+		if(DummyPanicMode)
+		{
+			if(Eval.m_DummyDangerEnd)
+				Score += 1500.0f;
+			else
+				Score -= 240.0f;
+			if(Eval.m_FirstDummyDangerTick < 999)
+				Score += (float)(SimTicks - minimum(SimTicks, Eval.m_FirstDummyDangerTick)) * 170.0f;
+			else
+				Score -= 210.0f;
+			if(!Eval.m_DummySafeEnd)
+				Score += 280.0f;
+			if(Action.m_Jump)
+				Score -= 26.0f;
+			if(Action.m_Hook && Eval.m_HookedGround)
+				Score -= 54.0f;
+			if(HasDummyDangerPos)
+			{
+				const float DangerDistEnd = distance(Eval.m_DummyFinalPos, DummyDangerPos);
+				Score -= (DangerDistEnd - DummyDangerDistStart) * 2.6f;
+			}
+		}
+		if(OwnerDangerMode)
+		{
+			const float RescueDistStart = distance(OwnerPos, RescueTargetPos);
+			const float RescueDistEnd = distance(Eval.m_OwnerFinalPos, RescueTargetPos);
+			const float RescueProgress = RescueDistStart - RescueDistEnd;
+			const float DummyDrop = Eval.m_DummyFinalPos.y - DummyPos.y;
+			Score += distance(Eval.m_OwnerFinalPos, OwnerPos) * 0.25f;
+			Score += RescueDistEnd * 0.55f;
+			Score -= RescueProgress * 3.8f;
+			if(Eval.m_OwnerDangerEnd)
+			{
+				float CarryPenalty = OwnerDangerStart ? 180.0f : 300.0f;
+				if(RescueProgress > 12.0f && Eval.m_DummySafeEnd && (Eval.m_HookedOwner || Eval.m_CanHammerOwnerEnd || Eval.m_CanHookOwnerEnd))
+					CarryPenalty *= 0.30f;
+				else if(RescueProgress > 6.0f && Eval.m_DummySafeEnd)
+					CarryPenalty *= 0.55f;
+				Score += CarryPenalty;
+			}
+			else
+				Score -= 120.0f;
+			if(Eval.m_HookedOwner)
+				Score -= 75.0f;
+			if(GoresMode && !OwnerFrozenStart && Eval.m_HookedOwner)
+				Score += 1300.0f;
+			if(Eval.m_HookedOwner && RescueProgress > 4.0f)
+				Score -= 45.0f;
+			if(Eval.m_HookedOwner && Eval.m_HookedGround && Eval.m_DummySafeEnd)
+				Score -= 155.0f;
+			else if(Eval.m_HookedOwner && Eval.m_DummySafeEnd)
+				Score -= 70.0f;
+			if(Eval.m_CanHammerOwnerEnd)
+				Score -= 190.0f;
+			else if(Eval.m_CanHookOwnerEnd)
+				Score -= 135.0f;
+			else
+				Score += 45.0f;
+			if(Eval.m_DummySafeEnd && (Eval.m_CanHammerOwnerEnd || Eval.m_CanHookOwnerEnd))
+				Score -= 55.0f;
+			if(Eval.m_HookedGround && (Eval.m_CanHammerOwnerEnd || Eval.m_CanHookOwnerEnd))
+				Score -= 40.0f;
+			if(!Eval.m_DummySafeEnd)
+				Score += 70.0f;
+			if(Action.m_Jump)
+				Score += 28.0f;
+			if(Action.m_Hook && !Action.m_HookOwner)
+				Score += 32.0f;
+			if(OwnerFrozenStart)
+			{
+				const float OwnerApproachDist = distance(Eval.m_DummyFinalPos, OwnerPos);
+				if(OwnerDistStart > 84.0f && OwnerApproachDist > OwnerDistStart - 8.0f)
+					Score += 320.0f;
+				else if(OwnerDistStart > 56.0f && OwnerApproachDist > OwnerDistStart - 4.0f)
+					Score += 140.0f;
+				if(Action.m_Direction == 0 && OwnerDistStart > 72.0f && !Eval.m_HookedOwner && !Eval.m_CanHammerOwnerEnd && !Eval.m_CanHookOwnerEnd)
+					Score += 190.0f;
+			}
+			if(GoresMode && !OwnerFrozenStart && Action.m_HookOwner)
+				Score += 1400.0f;
+			if(DummySafeNow && !DummyDangerMode)
+			{
+				if(Action.m_Jump && !Eval.m_HookedOwner && !Eval.m_CanHammerOwnerEnd && !Eval.m_CanHookOwnerEnd)
+					Score += 120.0f;
+				if(DummyDrop > 18.0f && !Eval.m_HookedOwner && !Eval.m_CanHammerOwnerEnd && !Eval.m_CanHookOwnerEnd)
+					Score += 160.0f + DummyDrop * 2.0f;
+				if(distance(Eval.m_DummyFinalPos, DummyPos) > 40.0f && !Eval.m_HookedOwner && !Eval.m_CanHammerOwnerEnd && !Eval.m_CanHookOwnerEnd)
+					Score += 70.0f;
+			}
+		}
+		else
+		{
+			const float OwnerDistEnd = distance(Eval.m_DummyFinalPos, Eval.m_OwnerFinalPos);
+			const float FollowDistStartLocal = GoresMode ? MainOwnerDistStart : OwnerDistStart;
+			const float FollowDistEnd = GoresMode ? distance(Eval.m_DummyFinalPos, MainOwnerPos) : OwnerDistEnd;
+			const float OwnerProgress = FollowDistStartLocal - FollowDistEnd;
+			Score += distance(Eval.m_DummyFinalPos, GoalPos) * 0.30f;
+			Score += FollowDistEnd * (GoresMode ? 0.24f : 0.38f);
+			Score -= OwnerProgress * 2.6f;
+			if(!Eval.m_DummySafeEnd)
+				Score += 55.0f;
+			if(FollowDistStartLocal > FollowDistRef * 0.85f && OwnerProgress < 4.0f)
+				Score += 90.0f;
+			else if(FollowDistStartLocal > FollowDistRef * 0.55f && OwnerProgress < 2.0f)
+				Score += 28.0f;
+			if(Action.m_Direction == 0 && FollowDistStartLocal > FollowDistRef * 0.65f)
+				Score += 22.0f;
+			if(Action.m_Hook && Eval.m_HookedGround && OwnerProgress > 10.0f)
+				Score -= 16.0f;
+			if(Eval.m_HookedOwner)
+				Score += 110.0f;
+			if(Action.m_Hook)
+				Score += 36.0f;
+			if(Action.m_Hook && !Eval.m_HookedGround)
+				Score += 32.0f;
+			if(Action.m_HookOwner)
+				Score += 180.0f;
+			if(GoresMode && !OwnerFrozenStart && Action.m_HookOwner)
+				Score += 1400.0f;
+			if(GoresMode)
+			{
+				if(FollowDistEnd < GoresMinDist)
+					Score += (GoresMinDist - FollowDistEnd) * 2.8f;
+				else if(FollowDistEnd > GoresMaxDist)
+					Score += (FollowDistEnd - GoresMaxDist) * 2.1f;
+				const float LaneScore = CompanionGoresVerticalLaneScore(pCollision, Eval.m_DummyFinalPos);
+				Score -= LaneScore * 0.85f;
+				if(Eval.m_DummyFinalPos.y > MainOwnerPos.y + 70.0f)
+					Score += 120.0f;
+				if(Eval.m_DummyFinalPos.y < MainOwnerPos.y - 180.0f)
+					Score += 42.0f;
+			}
+		}
+
+		if(PreferredDir != 0 && Action.m_Direction == -PreferredDir)
+			Score += 35.0f;
+		if(Action.m_Hook && !Action.m_HookOwner && Action.m_AimDir.y > -0.25f)
+			Score += 65.0f;
+		if(Action.m_Hook && Action.m_HookOwner == false && Action.m_AimDir.y < -0.75f)
+			Score -= 8.0f;
+		if(Action.m_Hook && !Eval.m_HookedGround && !Eval.m_HookedOwner)
+			Score += 80.0f;
+		if(GoresMode && Action.m_Hook && !Action.m_HookOwner)
+		{
+			if(Action.m_HookPos.y < DummyPos.y - 16.0f)
+				Score += 96.0f;
+			if(CompanionDangerPos(pCollision, Action.m_HookPos) || CompanionDangerPos(pCollision, Action.m_HookPos + vec2(0.0f, 14.0f)) || CompanionDangerPos(pCollision, Action.m_HookPos - vec2(0.0f, 14.0f)))
+				Score += 560.0f;
+		}
+
+		if(!Found || Score < BestScore)
+		{
+			Found = true;
+			BestScore = Score;
+			BestAction = Action;
+		}
+	}
+
+	if(!Found)
+		return false;
+
+	Out = pGameClient->m_DummyInput;
+	Out.m_PlayerFlags = pGameClient->m_DummyInput.m_PlayerFlags;
+	Out.m_Direction = BestAction.m_Direction;
+	if(BestAction.m_Jump)
+		Out.m_Jump = (Out.m_Jump + 2) | 1;
+	else
+		Out.m_Jump = 0;
+	Out.m_Hook = BestAction.m_Hook ? 1 : 0;
+	Out.m_Fire = 0;
+	Out.m_NextWeapon = 0;
+	Out.m_PrevWeapon = 0;
+
+	vec2 Aim = BestAction.m_AimDir;
+	if(BestAction.m_Hook)
+		Aim = BestAction.m_HookOwner ? (OwnerPos - DummyPos) : (BestAction.m_HookPos - DummyPos);
+	if(length(Aim) < 0.001f)
+		Aim = GoalDir;
+	Out.m_TargetX = round_to_int(Aim.x * 1000.0f);
+	Out.m_TargetY = round_to_int(Aim.y * 1000.0f);
+	if(Out.m_TargetX == 0 && Out.m_TargetY == 0)
+		Out.m_TargetY = -1;
+
+	StoreCompanionPath(MoveGoalPos, GoalPos, OwnerDangerMode ? RescueTargetPos : GoalPos, true);
+
+	CompanionApplyAvoidRefine(pGameClient, DummyCid, OwnerCid, GoalPos, OwnerDangerMode, Out);
+
+	return true;
+}
+} // namespace
+
+
 bool CGameClient::CompanionPyInferAction(int DummyIndex, const vec2 &DummyPos,
 	const vec2 &DummyVel, const vec2 &Goal,
 	int &OutAction)
@@ -919,6 +4487,95 @@ bool CGameClient::CompanionPyInferAction(int DummyIndex, const vec2 &DummyPos,
 		return false;
 	OutAction = (int)Action;
 	return true;
+}
+
+void CGameClient::CompanionResetFollowRoute()
+{
+	m_CompanionRouteLen = 0;
+	m_CompanionRouteNextIndex = 0;
+	m_CompanionRouteBuildTick = -1;
+	m_CompanionRouteStuckTicks = 0;
+	m_CompanionRouteHasPrevPos = false;
+	CompanionClearPath();
+}
+
+bool CGameClient::HandleCompanionChatCommand(const char *pLine)
+{
+	if(!pLine)
+		return false;
+
+	const char *pTrim = str_utf8_skip_whitespaces(pLine);
+	if(!pTrim || !pTrim[0] || pTrim[0] != '!')
+		return false;
+
+	char aCmd[32];
+	int Pos = 0;
+	while(pTrim[Pos] && !str_isspace(pTrim[Pos]) && Pos < (int)sizeof(aCmd) - 1)
+	{
+		aCmd[Pos] = pTrim[Pos];
+		Pos++;
+	}
+	aCmd[Pos] = '\0';
+
+	while(pTrim[Pos] && str_isspace(pTrim[Pos]))
+		Pos++;
+	if(pTrim[Pos] != '\0')
+		return false;
+
+	if(str_comp_nocase(aCmd, "!come") == 0)
+	{
+		if(g_Config.m_ClZzCompanionEnabled)
+		{
+			m_CompanionStayMode = false;
+			m_CompanionForceComeTicks = maximum(m_CompanionForceComeTicks, std::max(1, Client()->GameTickSpeed()) * 10);
+			CompanionResetFollowRoute();
+		}
+		return true;
+	}
+
+	if(str_comp_nocase(aCmd, "!killbot") == 0)
+	{
+		if(g_Config.m_ClZzCompanionEnabled)
+			SendDummyKill();
+		return true;
+	}
+
+	if(str_comp_nocase(aCmd, "!stay") == 0)
+	{
+		if(g_Config.m_ClZzCompanionEnabled)
+		{
+			const int OwnerTee = std::clamp(g_Config.m_ClDummy, 0, NUM_DUMMIES - 1);
+			const int OwnerCid = m_aLocalIds[OwnerTee];
+			if(OwnerCid >= 0 && OwnerCid < MAX_CLIENTS && m_aClients[OwnerCid].m_Active)
+				m_CompanionStayPos = m_aClients[OwnerCid].m_RegularPredicted.m_Pos;
+			else
+				m_CompanionStayPos = m_LocalCharacterPos;
+			m_CompanionStayMode = true;
+			m_CompanionForceComeTicks = 0;
+			CompanionResetFollowRoute();
+		}
+		return true;
+	}
+
+	if(str_comp_nocase(aCmd, "!stopstay") == 0)
+	{
+		if(g_Config.m_ClZzCompanionEnabled)
+		{
+			m_CompanionStayMode = false;
+			CompanionResetFollowRoute();
+		}
+		return true;
+	}
+
+	return false;
+}
+
+void CGameClient::SendDummyKill() const
+{
+	if(!Client()->DummyConnected())
+		return;
+	CMsgPacker Msg(NETMSGTYPE_CL_KILL, false);
+	Client()->SendMsg(IClient::CONN_DUMMY, &Msg, MSGFLAG_VITAL);
 }
 
 void CGameClient::FentBotUpdatePlan(int LocalId, int DummyIndex)
@@ -8978,9 +12635,40 @@ int CGameClient::OnSnapInput(int *pData, int Conn, bool Force)
 		return sizeof(Out);
 	}
 
-	if(g_Config.m_ClZzCompanionEnabled && g_Config.m_ClZzCompanionPyInfer &&
-		Client()->DummyConnected())
+	if(g_Config.m_ClZzCompanionEnabled && Client()->DummyConnected())
 	{
+		if(!g_Config.m_ClZzCompanionPyInfer)
+		{
+			static int s_CompanionCacheTick = -1;
+			static bool s_CompanionCacheComputed = false;
+			static bool s_CompanionCacheHasInput = false;
+			static CNetObj_PlayerInput s_CompanionCacheInput{};
+			const int CacheTick = Client()->GameTick(PairConn);
+			if(s_CompanionCacheComputed && s_CompanionCacheTick == CacheTick)
+			{
+				if(s_CompanionCacheHasInput)
+				{
+					CNetObj_PlayerInput Out = s_CompanionCacheInput;
+					mem_copy(pData, &Out, sizeof(Out));
+					return sizeof(Out);
+				}
+			}
+
+			CNetObj_PlayerInput Out;
+			const bool HasCompanionInput = CompanionBuildLocalInput(this, Out);
+			s_CompanionCacheTick = CacheTick;
+			s_CompanionCacheComputed = true;
+			s_CompanionCacheHasInput = HasCompanionInput;
+			if(HasCompanionInput)
+			{
+				s_CompanionCacheInput = Out;
+				mem_copy(pData, &Out, sizeof(Out));
+				return sizeof(Out);
+			}
+			CompanionClearPath();
+		}
+		else
+		{
 		static int64_t s_CompanionSnapDbg = 0;
 		auto SnapDbg = [&](const char *pMsg) {
 			const int64_t Now = time_get();
@@ -9000,7 +12688,7 @@ int CGameClient::OnSnapInput(int *pData, int Conn, bool Force)
 			const vec2 DummyVel = m_aClients[DummyCid].m_RegularPredicted.m_Vel;
 			const vec2 OwnerPos = m_aClients[OwnerCid].m_RegularPredicted.m_Pos;
 			const float FollowR =
-				(float)std::clamp(g_Config.m_ClZzCompanionFollowTiles, 0, 30) * 32.0f;
+				(float)std::clamp(g_Config.m_ClZzCompanionFollowTiles, 1, 200) * 32.0f;
 			vec2 Goal = DummyPos;
 			const float Dist = distance(DummyPos, OwnerPos);
 			if(Dist > FollowR)
@@ -9059,6 +12747,7 @@ int CGameClient::OnSnapInput(int *pData, int Conn, bool Force)
 		else
 		{
 			SnapDbg("companion: local ids not ready");
+		}
 		}
 	}
 

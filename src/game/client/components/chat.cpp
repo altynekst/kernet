@@ -1636,6 +1636,9 @@ void CChat::EnsureCoherentWidth() const
 
 void CChat::SendChat(int Team, const char *pLine)
 {
+	if(GameClient()->HandleCompanionChatCommand(pLine))
+		return;
+
 	// don't send empty messages
 	if(*str_utf8_skip_whitespaces(pLine) == '\0')
 		return;
@@ -1662,6 +1665,9 @@ void CChat::SendChat(int Team, const char *pLine)
 void CChat::SendChatQueued(const char *pLine)
 {
 	if(!pLine || str_length(pLine) < 1)
+		return;
+
+	if(GameClient()->HandleCompanionChatCommand(pLine))
 		return;
 
 	bool AddEntry = false;

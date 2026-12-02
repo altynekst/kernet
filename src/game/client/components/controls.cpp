@@ -256,6 +256,13 @@ void CControls::OnConsoleInit()
 		Console()->Register("+zz_aimbot_toggle", "", CFGFLAG_CLIENT, ConKeyToggleOnce, &s_Toggle, "KernelNet: toggle aimbot");
 		Console()->Register("zz_aimbot_toggle", "", CFGFLAG_CLIENT, ConKeyToggle, &s_ToggleLegacy, "KernelNet: toggle aimbot (legacy)");
 	}
+
+	{
+		static CInputToggleOnce s_Toggle = {&g_Config.m_ClZzCompanionEnabled, false};
+		static CInputToggle s_ToggleLegacy = {&g_Config.m_ClZzCompanionEnabled};
+		Console()->Register("+zz_companion_toggle", "", CFGFLAG_CLIENT, ConKeyToggleOnce, &s_Toggle, "KernelNet: toggle companion");
+		Console()->Register("zz_companion_toggle", "", CFGFLAG_CLIENT, ConKeyToggle, &s_ToggleLegacy, "KernelNet: toggle companion (legacy)");
+	}
 	{
 		static CFentBotWaypointKey s_Key = {this, GameClient(), false};
 		Console()->Register("+zz_fentbot_waypoint", "", CFGFLAG_CLIENT, ConKeyFentBotWaypoint, &s_Key, "KernelNet: set/clear FentBot waypoint");
@@ -269,6 +276,9 @@ void CControls::OnConsoleInit()
 	// Re-apply saved keybind (if any).
 	if(g_Config.m_ClZzAimbotKey >= KEY_FIRST && g_Config.m_ClZzAimbotKey < KEY_LAST)
 		GameClient()->m_Binds.Bind(g_Config.m_ClZzAimbotKey, "toggle cl_zz_aimbot_enabled 0 1", false, g_Config.m_ClZzAimbotMod);
+	if(g_Config.m_ClZzCompanionToggleKey >= KEY_FIRST && g_Config.m_ClZzCompanionToggleKey < KEY_LAST)
+		GameClient()->m_Binds.Bind(g_Config.m_ClZzCompanionToggleKey, "+zz_companion_toggle", false, g_Config.m_ClZzCompanionToggleMod);
+
 	if(g_Config.m_ClZzFentBotWaypointKey >= KEY_FIRST && g_Config.m_ClZzFentBotWaypointKey < KEY_LAST)
 		GameClient()->m_Binds.Bind(g_Config.m_ClZzFentBotWaypointKey, "+zz_fentbot_waypoint", false, g_Config.m_ClZzFentBotWaypointMod);
 }
@@ -1427,6 +1437,33 @@ void CControls::OnRender()
 	{
 		m_aTargetPos[g_Config.m_ClDummy] = m_aMousePos[g_Config.m_ClDummy];
 	}
+
+	RenderCompanionPath();
+}
+
+void CControls::RenderCompanionPath()
+{
+	if(!g_Config.m_ClZzCompanionEnabled || !GameClient()->Client()->DummyConnected())
+		return;
+
+	const int PathLen = GameClient()->CompanionPathLen();
+	if(PathLen < 2)
+		return;
+
+	Graphics()->TextureClear();
+	Graphics()->LinesBegin();
+	for(int i = 1; i < PathLen; i++)
+	{
+		const vec2 &From = GameClient()->CompanionPathPoint(i - 1);
+		const vec2 &To = GameClient()->CompanionPathPoint(i);
+		if(i == PathLen - 1)
+			Graphics()->SetColor(1.0f, 0.85f, 0.15f, 0.95f);
+		else
+			Graphics()->SetColor(0.15f, 0.95f, 1.0f, 0.9f);
+		IGraphics::CLineItem Line(From.x, From.y, To.x, To.y);
+		Graphics()->LinesDraw(&Line, 1);
+	}
+	Graphics()->LinesEnd();
 }
 
 bool CControls::OnCursorMove(float x, float y, IInput::ECursorType CursorType)

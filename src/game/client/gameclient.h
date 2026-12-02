@@ -711,6 +711,34 @@ public:
 	NETSOCKET m_CompanionPySock = nullptr;
 	bool m_CompanionPyConnected = false;
 	int64_t m_CompanionPyLastConnectAttempt = 0;
+	static constexpr int COMPANION_MAX_PATH_POINTS_PUBLIC = 8;
+	int CompanionPathLen() const { return m_CompanionPathLen; }
+	const vec2 &CompanionPathPoint(int Index) const { return m_aCompanionPath[Index]; }
+	void CompanionClearPath() { m_CompanionPathLen = 0; }
+	void CompanionPushPathPoint(vec2 Pos)
+	{
+		if(m_CompanionPathLen > 0 && distance(m_aCompanionPath[m_CompanionPathLen - 1], Pos) < 4.0f)
+			return;
+		if(m_CompanionPathLen < (int)m_aCompanionPath.size())
+			m_aCompanionPath[m_CompanionPathLen++] = Pos;
+	}
+
+	std::array<vec2, COMPANION_MAX_PATH_POINTS_PUBLIC> m_aCompanionPath;
+	int m_CompanionPathLen = 0;
+	static constexpr int COMPANION_ROUTE_CACHE_POINTS = 96;
+	std::array<vec2, COMPANION_ROUTE_CACHE_POINTS> m_aCompanionRoutePoints;
+	int m_CompanionRouteLen = 0;
+	int m_CompanionRouteNextIndex = 0;
+	vec2 m_CompanionRouteGoal = vec2(0.0f, 0.0f);
+	vec2 m_CompanionRouteLastDummyPos = vec2(0.0f, 0.0f);
+	int m_CompanionRouteBuildTick = -1;
+	int m_CompanionRouteStuckTicks = 0;
+	int m_CompanionForceComeTicks = 0;
+	bool m_CompanionRouteHasPrevPos = false;
+	bool m_CompanionStayMode = false;
+	vec2 m_CompanionStayPos = vec2(0.0f, 0.0f);
+	int m_CompanionFrozenTicks = 0;
+
 	IOHANDLE m_FentBotRecordHandle = 0;
 	bool m_FentBotRecordActive = false;
 	uint64_t m_FentBotRecordWritten = 0;
@@ -1160,6 +1188,10 @@ public:
 	void SendInfo(bool Start);
 	void SendDummyInfo(bool Start, int Conn = IClient::CONN_DUMMY) override;
 	void SendKill() const;
+	void SendDummyKill() const;
+	bool HandleCompanionChatCommand(const char *pLine);
+	void CompanionResetFollowRoute();
+
 	void SendReadyChange7();
 
 	void ApplyPreInputs(int Tick, bool Direct, CGameWorld &GameWorld);

@@ -104,14 +104,14 @@ jobs:
           export ANDROID_HOME="/home/runner/Android/Sdk"
           unset ANDROID_SDK_ROOT
           export PATH=/home/runner/cmake/bin:$PATH
-          scripts/android/cmake_android.sh "${{ inputs.arch || 'arm64' }}" Melancholy org.ddnet.client Release build-melancholy
+          scripts/android/cmake_android.sh "${{ inputs.arch || 'arm' }}" Melancholy org.ddnet.client Release build-melancholy
           mkdir artifacts
           mv build-melancholy/Melancholy.apk artifacts/
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: melancholy-android-${{ inputs.arch || 'arm64' }}
+          name: melancholy-android-${{ inputs.arch || 'arm' }}
           path: artifacts
 
       - name: Release

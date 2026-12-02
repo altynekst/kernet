@@ -74,6 +74,7 @@ public:
 
 	void OnReset() override;
 	void OnRender() override;
+	void RenderCompanionPath();
 	void OnMessage(int MsgType, void *pRawMsg) override;
 	bool OnCursorMove(float x, float y, IInput::ECursorType CursorType) override;
 	void OnConsoleInit() override;

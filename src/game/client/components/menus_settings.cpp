@@ -3873,6 +3873,80 @@ void CMenus::RenderSettingsDDNet(CUIRect MainView)
 	s_RunOnJoinInput.SetEmptyText(Localize("Chat command (e.g. showall 1)"));
 	Ui()->DoEditBox(&s_RunOnJoinInput, &Button, 14.0f);
 
+	// Companion (KernelNet)
+	Miscellaneous.HSplitTop(10.0f, nullptr, &Miscellaneous);
+	Miscellaneous.HSplitTop(20.0f, &Label, &Miscellaneous);
+	Miscellaneous.HSplitTop(2.0f, nullptr, &Miscellaneous);
+	Ui()->DoLabel(&Label, Localize("Companion"), 20.0f, TEXTALIGN_ML);
+	Miscellaneous.HSplitTop(5.0f, nullptr, &Miscellaneous);
+
+	static CUi::SDropDownState s_CompanionModeState;
+	static CScrollRegion s_CompanionModeScroll;
+	s_CompanionModeState.m_SelectionPopupContext.m_pScrollRegion = &s_CompanionModeScroll;
+	const char *apCompanionModes[] = {Localize("PvP"), Localize("Gores")};
+	Miscellaneous.HSplitTop(20.0f, &Button, &Miscellaneous);
+	g_Config.m_ClZzCompanionMode = Ui()->DoDropDown(&Button, g_Config.m_ClZzCompanionMode, apCompanionModes, 2, s_CompanionModeState);
+
+	Miscellaneous.HSplitTop(20.0f, &Button, &Miscellaneous);
+	if(DoButton_CheckBoxAutoVMarginAndSet(&g_Config.m_ClZzCompanionEnabled, Localize("Companion"), &g_Config.m_ClZzCompanionEnabled, &Button, 20.0f))
+	{
+		if(g_Config.m_ClZzCompanionEnabled)
+			g_Config.m_ClZzCompanionPyInfer = 0;
+	}
+
+	if(g_Config.m_ClZzCompanionMode == 0)
+	{
+		Miscellaneous.HSplitTop(20.0f, &Button, &Miscellaneous);
+		DoButton_CheckBoxAutoVMarginAndSet(&g_Config.m_ClZzCompanionFightMode, Localize("Агрессивный мод"), &g_Config.m_ClZzCompanionFightMode, &Button, 20.0f);
+		Miscellaneous.HSplitTop(20.0f, &Button, &Miscellaneous);
+		DoButton_CheckBoxAutoVMarginAndSet(&g_Config.m_ClZzCompanionNoAggroTeam, Localize("Не бить тиммейтов и спасать их"), &g_Config.m_ClZzCompanionNoAggroTeam, &Button, 20.0f);
+		Miscellaneous.HSplitTop(20.0f, &Button, &Miscellaneous);
+		DoButton_CheckBoxAutoVMarginAndSet(&g_Config.m_ClZzCompanionHitOnlyWars, Localize("Бить только варов"), &g_Config.m_ClZzCompanionHitOnlyWars, &Button, 20.0f);
+		Miscellaneous.HSplitTop(20.0f, &Button, &Miscellaneous);
+		DoButton_CheckBoxAutoVMarginAndSet(&g_Config.m_ClZzCompanionRescueOnlyFrozen, Localize("Спасать только после фриза"), &g_Config.m_ClZzCompanionRescueOnlyFrozen, &Button, 20.0f);
+		Miscellaneous.HSplitTop(20.0f, &Button, &Miscellaneous);
+		Ui()->DoScrollbarOption(&g_Config.m_ClZzCompanionFollowTiles, &g_Config.m_ClZzCompanionFollowTiles, &Button, Localize("Follow tiles"), 5, 200);
+		Miscellaneous.HSplitTop(20.0f, &Button, &Miscellaneous);
+		Ui()->DoScrollbarOption(&g_Config.m_ClZzCompanionSpacingTiles, &g_Config.m_ClZzCompanionSpacingTiles, &Button, Localize("Spacing (tiles)"), 1, 20);
+	}
+	else
+	{
+		Miscellaneous.HSplitTop(20.0f, &Button, &Miscellaneous);
+		DoButton_CheckBoxAutoVMarginAndSet(&g_Config.m_ClZzCompanionGoresRescueAll, Localize("Спасать всех"), &g_Config.m_ClZzCompanionGoresRescueAll, &Button, 20.0f);
+		Miscellaneous.HSplitTop(20.0f, &Button, &Miscellaneous);
+		Ui()->DoScrollbarOption(&g_Config.m_ClZzCompanionGoresMinTiles, &g_Config.m_ClZzCompanionGoresMinTiles, &Button, Localize("Min distance (tiles)"), 3, 20);
+		Miscellaneous.HSplitTop(20.0f, &Button, &Miscellaneous);
+		Ui()->DoScrollbarOption(&g_Config.m_ClZzCompanionGoresMaxTiles, &g_Config.m_ClZzCompanionGoresMaxTiles, &Button, Localize("Max distance (tiles)"), 4, 30);
+		if(g_Config.m_ClZzCompanionGoresMaxTiles < g_Config.m_ClZzCompanionGoresMinTiles)
+			g_Config.m_ClZzCompanionGoresMaxTiles = g_Config.m_ClZzCompanionGoresMinTiles;
+	}
+
+	Miscellaneous.HSplitTop(4.0f, nullptr, &Miscellaneous);
+	Miscellaneous.HSplitTop(20.0f, &Label, &Miscellaneous);
+	Miscellaneous.HSplitTop(2.0f, nullptr, &Miscellaneous);
+	Ui()->DoLabel(&Label, Localize("Companion toggle keybind"), 14.0f, TEXTALIGN_ML);
+	Miscellaneous.HSplitTop(20.0f, &Button, &Miscellaneous);
+	static CButtonContainer s_CompanionKeyReader;
+	static CButtonContainer s_CompanionKeyClear;
+	CBindSlot CurrentBindCompanion((int)g_Config.m_ClZzCompanionToggleKey, (int)g_Config.m_ClZzCompanionToggleMod);
+	const auto ResCompanion = GameClient()->m_KeyBinder.DoKeyReader(&s_CompanionKeyReader, &s_CompanionKeyClear, &Button, CurrentBindCompanion, false);
+	if(!ResCompanion.m_Aborted && (ResCompanion.m_Bind.m_Key != CurrentBindCompanion.m_Key || ResCompanion.m_Bind.m_ModifierMask != CurrentBindCompanion.m_ModifierMask))
+	{
+		if(CurrentBindCompanion.m_Key >= KEY_FIRST && CurrentBindCompanion.m_Key < KEY_LAST)
+			GameClient()->m_Binds.Bind(CurrentBindCompanion.m_Key, "", false, CurrentBindCompanion.m_ModifierMask);
+		g_Config.m_ClZzCompanionToggleKey = ResCompanion.m_Bind.m_Key;
+		g_Config.m_ClZzCompanionToggleMod = ResCompanion.m_Bind.m_ModifierMask;
+		if(ResCompanion.m_Bind.m_Key >= KEY_FIRST && ResCompanion.m_Bind.m_Key < KEY_LAST)
+			GameClient()->m_Binds.Bind(ResCompanion.m_Bind.m_Key, "+zz_companion_toggle", false, ResCompanion.m_Bind.m_ModifierMask);
+	}
+	Miscellaneous.HSplitTop(4.0f, nullptr, &Miscellaneous);
+	Miscellaneous.HSplitTop(30.0f, &Label, &Miscellaneous);
+	if(g_Config.m_ClZzCompanionMode == 0)
+		Ui()->DoLabel(&Label, Localize("PvP: самостоятельно бьет игроков и спасает вас."), 14.0f, TEXTALIGN_ML);
+	else
+		Ui()->DoLabel(&Label, Localize("Gores: держит 4-12 тайлов, спасает игроков и проходит узкие туннели."), 14.0f, TEXTALIGN_ML);
+
+
 #if defined(CONF_FAMILY_WINDOWS)
 	static CButtonContainer s_ButtonUnregisterShell;
 	Miscellaneous.HSplitTop(10.0f, nullptr, &Miscellaneous);
